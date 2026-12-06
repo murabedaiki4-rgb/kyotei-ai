@@ -3,6 +3,7 @@ import pickle
 import time
 from itertools import combinations
 from datetime import datetime
+from zoneinfo import ZoneInfo
 import streamlit as st
 import pandas as pd
 from scraper import JCD_MAP, get_racelist, get_beforeinfo, get_odds3t
@@ -14,6 +15,11 @@ from logger import (
     get_venue_stats,
     fetch_all_venues_daily_results
 )
+
+JST = ZoneInfo("Asia/Tokyo")
+
+def now_jst() -> datetime:
+    return datetime.now(JST)
 
 st.set_page_config(page_title="競艇3連単期待値AI（公式フォーメーション予想）", layout="wide")
 
@@ -517,7 +523,7 @@ with tab1:
 
     col1, col2, col3 = st.columns(3)
     with col1:
-        hd = st.text_input("開催日 (YYYYMMDD)", value=datetime.now().strftime("%Y%m%d"))
+        hd = st.text_input("開催日 (YYYYMMDD)", value=now_jst().strftime("%Y%m%d"))
     with col2:
         jcd_options = [f"{k}:{v}" for k, v in JCD_MAP.items()]
         selected_jcd = st.selectbox("競艇場を選択", jcd_options, index=11)
@@ -589,7 +595,7 @@ with tab1:
 # --- タブ2：〆切5分前自動監視（公式ルール固定・初回のみ確定ロック記録） ---
 with tab2:
     render_mascot("本日の全開催場をパトロール中！締切2〜7分前に入ったレースを公式固定ルールで1回だけ確定記録するよ！")
-    today_hd = datetime.now().strftime("%Y%m%d")
+    today_hd = now_jst().strftime("%Y%m%d")
 
     if st.button("本日の全場スケジュールを読み込む"):
         with st.spinner("公式番組表アーカイブから全場スケジュールを一括取得中..."):
@@ -601,7 +607,7 @@ with tab2:
         sched_df = st.session_state["schedule"]
         auto_run = st.checkbox("自動監視をオンにする（30秒ごとに自動チェック＆公式確定記録）", value=False)
 
-        now = datetime.now()
+        now = now_jst()
         target_races = []
         for _, row in sched_df.iterrows():
             try:
@@ -651,7 +657,7 @@ with tab2:
                 except Exception as e:
                     st.error(f"取得エラー: {e}")
         else:
-            st.info(f"現在時刻（{now.strftime('%H:%M:%S')}）時点で、締切2〜7分前のレースはありません。")
+            st.info(f"現在時刻（{now.strftime('%H:%M:%S')} JST）時点で、締切2〜7分前のレースはありません。")
 
         if auto_run:
             time.sleep(30)
@@ -724,7 +730,7 @@ with tab3:
 with tab4:
     render_mascot("本日の全開催場の確定3連単・払戻金と、AIの公式予想が的中したかどうかを場ごとに一覧チェックできるよ！")
 
-    target_hd_tab4 = st.text_input("対象日 (YYYYMMDD)", value=datetime.now().strftime("%Y%m%d"), key="tab4_hd")
+    target_hd_tab4 = st.text_input("対象日 (YYYYMMDD)", value=now_jst().strftime("%Y%m%d"), key="tab4_hd")
     if st.button("全開催場の最新結果＆的中状況を取得する", type="primary"):
         with st.spinner("全開催場・全レースの確定結果とAIログを照合中..."):
             daily_res_df = cached_all_venues_results(target_hd_tab4)
