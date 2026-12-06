@@ -1,0 +1,10 @@
+﻿streamlit
+pandas
+numpy
+scikit-learn
+lightgbm
+requests
+beautifulsoup4
+lxml
+gspread
+google-auth
