@@ -427,6 +427,10 @@ def load_model():
     with open(MODEL_PKL, "rb") as f:
         return pickle.load(f)
 
+@st.cache_data(ttl=45, show_spinner=False)
+def cached_all_venues_results(hd_str: str) -> pd.DataFrame:
+    return fetch_all_venues_daily_results(hd_str)
+
 def predict_trifecta_ev(model_bundle, race_boats: pd.DataFrame, before_info: dict, odds_map: dict, jcd: str) -> pd.DataFrame:
     feat_df = build_features(race_boats, before_info, jcd)
     X = feat_df[FEATURE_COLS]
@@ -487,11 +491,11 @@ with st.sidebar:
     st.markdown("<div style='text-align:center; font-weight:bold; color:#0284c7; margin-bottom:12px;'>AIレーサーナビ：ボットちゃん</div>", unsafe_allow_html=True)
     st.header("公式AI基準ルール（固定）")
     st.markdown(f"""
-    - **本線フォーメーション:** {OFFICIAL_CONFIG['main_pts_min']}〜{OFFICIAL_CONFIG['main_pts_max']}点（〜{OFFICIAL_CONFIG['main_max_odds']:.0f}倍）
-    - **穴目フォーメーション:** {OFFICIAL_CONFIG['ana_pts_min']}〜{OFFICIAL_CONFIG['ana_pts_max']}点（{OFFICIAL_CONFIG['ana_min_odds']:.0f}〜{OFFICIAL_CONFIG['ana_max_odds']:.0f}倍）
-    - **穴目採用基準:** 平均EV {OFFICIAL_CONFIG['ana_min_ev']:.2f}以上
-    - **1点あたり投資額:** {OFFICIAL_CONFIG['bet_unit']}円
-    - **記録タイミング:** 締切2〜7分前に自動ロック
+- **本線フォーメーション:** {OFFICIAL_CONFIG['main_pts_min']}〜{OFFICIAL_CONFIG['main_pts_max']}点（〜{OFFICIAL_CONFIG['main_max_odds']:.0f}倍）
+- **穴目フォーメーション:** {OFFICIAL_CONFIG['ana_pts_min']}〜{OFFICIAL_CONFIG['ana_pts_max']}点（{OFFICIAL_CONFIG['ana_min_odds']:.0f}〜{OFFICIAL_CONFIG['ana_max_odds']:.0f}倍）
+- **穴目採用基準:** 平均EV {OFFICIAL_CONFIG['ana_min_ev']:.2f}以上
+- **1点あたり投資額:** {OFFICIAL_CONFIG['bet_unit']}円
+- **記録タイミング:** 締切2〜7分前に自動ロック
     """)
     st.caption("※誰がいつ閲覧しても買い目と回収率がブレないよう、公式基準ルールは完全固定されています。")
 
@@ -723,7 +727,7 @@ with tab4:
     target_hd_tab4 = st.text_input("対象日 (YYYYMMDD)", value=datetime.now().strftime("%Y%m%d"), key="tab4_hd")
     if st.button("全開催場の最新結果＆的中状況を取得する", type="primary"):
         with st.spinner("全開催場・全レースの確定結果とAIログを照合中..."):
-            daily_res_df = fetch_all_venues_daily_results(target_hd_tab4)
+            daily_res_df = cached_all_venues_results(target_hd_tab4)
             st.session_state["daily_res_df"] = daily_res_df
 
     if "daily_res_df" in st.session_state and not st.session_state["daily_res_df"].empty:
