@@ -190,8 +190,40 @@ def expand_formation(g1: list, g2: list, g3: list) -> list:
             for c in g3:
                 if c == a or c == b:
                     continue
-                combos.append(f"{a}-{b}-{c}")
+                combo = f"{a}-{b}-{c}"
+                if combo not in combos:
+                    combos.append(combo)
     return combos
+
+def _build_combos_df(combos: list, ev_df: pd.DataFrame, category: str) -> pd.DataFrame:
+    """フォーメーションから展開された買い目リスト（combos）を1点も欠かさずDataFrame化"""
+    ev_map = {str(r["買い目"]): r for _, r in ev_df.iterrows()}
+    rows = []
+    for combo in combos:
+        combo_str = str(combo)
+        if combo_str in ev_map:
+            r = ev_map[combo_str]
+            rows.append({
+                "買い目": combo_str,
+                "区分": category,
+                "AI的中確率(%)": float(r["AI的中確率(%)"]),
+                "直前オッズ": float(r["直前オッズ"]),
+                "期待値(EV)": float(r["期待値(EV)"]),
+                "1着AI確率(%)": float(r["1着AI確率(%)"]),
+            })
+        else:
+            c1 = int(combo_str.split("-")[0])
+            sub_1st = ev_df[ev_df["買い目"].str.startswith(f"{c1}-")] if not ev_df.empty else pd.DataFrame()
+            p1_val = float(sub_1st["1着AI確率(%)"].max()) if not sub_1st.empty else 0.0
+            rows.append({
+                "買い目": combo_str,
+                "区分": category,
+                "AI的中確率(%)": 0.0,
+                "直前オッズ": 0.0,
+                "期待値(EV)": 0.0,
+                "1着AI確率(%)": p1_val,
+            })
+    return pd.DataFrame(rows)
 
 def build_best_formation(
     ev_df: pd.DataFrame,
@@ -204,6 +236,7 @@ def build_best_formation(
     main_sum_prob: float = 0.0,
     ana_min_ev: float = 1.15
 ) -> dict:
+    """先に1着・2着・3着のフォーメーション候補を決め、展開した買い目（combos）をそのまま返す"""
     if exclude_combos is None:
         exclude_combos = set()
 
@@ -211,19 +244,30 @@ def build_best_formation(
     if valid_df.empty:
         return None
 
-    lookup = {}
-    for _, r in valid_df.iterrows():
-        lookup[r["買い目"]] = {
-            "prob": r["AI的中確率(%)"] / 100.0,
-            "odds": r["直前オッズ"],
-            "ev": r["期待値(EV)"]
+    lookup = {
+        str(r["買い目"]): {
+            "prob": float(r["AI的中確率(%)"]) / 100.0,
+            "odds": float(r["直前オッズ"]),
+            "ev": float(r["期待値(EV)"]),
         }
+        for _, r in valid_df.iterrows()
+    }
+
+    boat_1st_score = (
+        valid_df.groupby(valid_df["買い目"].str.split("-").str[0].astype(int))["1着AI確率(%)"]
+        .max()
+        .sort_values(ascending=False)
+    )
+    cand_1 = boat_1st_score.index.tolist()[:3]
 
     scored_df = valid_df[
         (~valid_df["買い目"].isin(exclude_combos)) &
         (valid_df["直前オッズ"] >= min_odds) &
         (valid_df["直前オッズ"] <= max_odds)
     ].copy()
+
+    if scored_df.empty:
+        return None
 
     if mode == "main":
         scored_df["score"] = (scored_df["AI的中確率(%)"] ** 0.65) * scored_df["期待値(EV)"]
@@ -233,13 +277,11 @@ def build_best_formation(
             return None
         scored_df["score"] = (scored_df["AI的中確率(%)"] ** 0.35) * (scored_df["期待値(EV)"] ** 1.3)
 
-    if scored_df.empty:
-        return None
-
-    top_rows = scored_df.sort_values("score", ascending=False).head(20)
-    cand_1 = sorted(list({int(x.split("-")[0]) for x in top_rows["買い目"]}))[:4]
-    cand_2 = sorted(list({int(x.split("-")[1]) for x in top_rows["買い目"]}))[:5]
-    cand_3 = sorted(list({int(x.split("-")[2]) for x in top_rows["買い目"]}))[:6]
+    top_rows = scored_df.sort_values("score", ascending=False).head(24)
+    if not cand_1:
+        cand_1 = sorted(list({int(x.split("-")[0]) for x in top_rows["買い目"]}))[:3]
+    cand_2 = sorted(list({int(x.split("-")[1]) for x in top_rows["買い目"]}))[:4]
+    cand_3 = sorted(list({int(x.split("-")[2]) for x in top_rows["買い目"]}))[:5]
 
     best_candidate = None
     best_total_score = -1.0
@@ -248,7 +290,7 @@ def build_best_formation(
         for g1 in combinations(cand_1, r1):
             for r2 in range(1, min(4, len(cand_2) + 1)):
                 for g2 in combinations(cand_2, r2):
-                    for r3 in range(2, min(5, len(cand_3) + 1)):
+                    for r3 in range(2, min(6, len(cand_3) + 1)):
                         for g3 in combinations(cand_3, r3):
                             combos = expand_formation(list(g1), list(g2), list(g3))
                             if not (min_pts <= len(combos) <= max_pts):
@@ -287,26 +329,32 @@ def build_best_formation(
     if best_candidate is None:
         if mode == "ana":
             return None
-        fallback_df = scored_df.sort_values("score", ascending=False).head(min_pts)
-        if fallback_df.empty:
-            return None
-        combos = fallback_df["買い目"].tolist()
-        g1 = sorted(list({int(c.split("-")[0]) for c in combos}))
-        g2 = sorted(list({int(c.split("-")[1]) for c in combos}))
-        g3 = sorted(list({int(c.split("-")[2]) for c in combos}))
-        probs = [lookup[c]["prob"] for c in combos]
-        evs = [lookup[c]["ev"] for c in combos]
-        odds_list = [lookup[c]["odds"] for c in combos]
+        g1 = [int(cand_1[0])]
+        g2 = [b for b in cand_2 if b != g1[0]][:2] or [b for b in range(1, 7) if b != g1[0]][:2]
+        g3 = [b for b in cand_3 if b != g1[0]][:3] or [b for b in range(1, 7) if b != g1[0]][:3]
+        combos = expand_formation(g1, g2, g3)
+        if len(combos) > max_pts:
+            combos = combos[:max_pts]
+        if len(combos) < min_pts:
+            extra = [
+                str(c) for c in scored_df["買い目"].tolist()
+                if str(c) not in combos and str(c) not in exclude_combos
+            ]
+            combos = (combos + extra)[:min_pts]
+
+        probs = [lookup[c]["prob"] for c in combos if c in lookup]
+        evs = [lookup[c]["ev"] for c in combos if c in lookup]
+        odds_list = [lookup[c]["odds"] for c in combos if c in lookup]
         best_candidate = {
-            "g1": g1,
-            "g2": g2,
-            "g3": g3,
+            "g1": sorted(list({int(c.split("-")[0]) for c in combos})),
+            "g2": sorted(list({int(c.split("-")[1]) for c in combos})),
+            "g3": sorted(list({int(c.split("-")[2]) for c in combos})),
             "combos": combos,
             "count": len(combos),
-            "sum_prob": round(sum(probs) * 100, 2),
-            "avg_ev": round(sum(evs) / len(evs), 2),
-            "min_odds": min(odds_list),
-            "max_odds": max(odds_list),
+            "sum_prob": round(sum(probs) * 100, 2) if probs else 0.0,
+            "avg_ev": round(sum(evs) / len(evs), 2) if evs else 0.0,
+            "min_odds": min(odds_list) if odds_list else 0.0,
+            "max_odds": max(odds_list) if odds_list else 0.0,
         }
 
     if mode == "ana" and best_candidate is not None:
@@ -339,9 +387,13 @@ def generate_official_formations(ev_df: pd.DataFrame) -> tuple[dict, dict]:
     )
     return main_form, ana_form
 
-def render_formation_panel(title: str, form_data: dict, ev_df: pd.DataFrame, is_main: bool = True):
+def render_formation_panel(title: str, form_data: dict, ev_df: pd.DataFrame, is_main: bool = True) -> pd.DataFrame:
     box_cls = "form-main" if is_main else "form-ana"
     tag_color = "#1d4ed8" if is_main else "#b45309"
+    category = "本線" if is_main else "穴目"
+
+    combos = list(form_data["combos"])
+    sub_df = _build_combos_df(combos, ev_df, category)
 
     b1_html = "".join([boat_badge_html(b) for b in form_data["g1"]])
     b2_html = "".join([boat_badge_html(b) for b in form_data["g2"]])
@@ -352,7 +404,7 @@ def render_formation_panel(title: str, form_data: dict, ev_df: pd.DataFrame, is_
     panel_html = (
         f'<div class="form-box {box_cls}">'
         f'<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">'
-        f'<div style="font-size:18px; font-weight:900; color:{tag_color};">{title} 【{notation}】（計 {form_data["count"]}点）</div>'
+        f'<div style="font-size:18px; font-weight:900; color:{tag_color};">{title} 【{notation}】（計 {len(combos)}点）</div>'
         f'<div style="font-size:13px; font-weight:700; color:#334155;">'
         f'合成的中率: <b>{form_data["sum_prob"]:.2f}%</b> ／ 平均EV: <b>{form_data["avg_ev"]:.2f}</b> ／ オッズ帯: <b>{form_data["min_odds"]:.1f}〜{form_data["max_odds"]:.1f}倍</b>'
         f'</div></div>'
@@ -363,22 +415,22 @@ def render_formation_panel(title: str, form_data: dict, ev_df: pd.DataFrame, is_
     )
     st.markdown(panel_html, unsafe_allow_html=True)
 
-    sub_df = ev_df[ev_df["買い目"].isin(form_data["combos"])].sort_values("期待値(EV)", ascending=False)
+    disp_df = sub_df.sort_values("期待値(EV)", ascending=False)
     pills = []
-    for _, r in sub_df.iterrows():
-        c1, c2, c3 = map(int, r["買い目"].split("-"))
+    for _, r in disp_df.iterrows():
+        c1, c2, c3 = map(int, str(r["買い目"]).split("-"))
         badges = f"{boat_badge_html(c1, True)}{boat_badge_html(c2, True)}{boat_badge_html(c3, True)}"
         pills.append(
             f'<span class="combo-pill">{badges}'
-            f'<span style="margin-left:6px; font-weight:700; color:#0f172a;">{r["直前オッズ"]:.1f}倍</span>'
-            f'<span style="margin-left:5px; font-size:12px; color:#0284c7;">(EV {r["期待値(EV)"]:.2f})</span>'
+            f'<span style="margin-left:6px; font-weight:700; color:#0f172a;">{float(r["直前オッズ"]):.1f}倍</span>'
+            f'<span style="margin-left:5px; font-size:12px; color:#0284c7;">(EV {float(r["期待値(EV)"]):.2f})</span>'
             f'</span>'
         )
     st.markdown(f'<div style="margin-bottom:18px;">{"".join(pills)}</div>', unsafe_allow_html=True)
     return sub_df
 
 def render_locked_saved_picks(saved_df: pd.DataFrame):
-    combos = saved_df["買い目"].tolist()
+    combos = [str(c) for c in saved_df["買い目"].tolist()]
     g1 = sorted(list({int(c.split("-")[0]) for c in combos}))
     g2 = sorted(list({int(c.split("-")[1]) for c in combos}))
     g3 = sorted(list({int(c.split("-")[2]) for c in combos}))
@@ -402,7 +454,7 @@ def render_locked_saved_picks(saved_df: pd.DataFrame):
 
     pills = []
     for _, r in saved_df.iterrows():
-        c1, c2, c3 = map(int, r["買い目"].split("-"))
+        c1, c2, c3 = map(int, str(r["買い目"]).split("-"))
         badges = f"{boat_badge_html(c1, True)}{boat_badge_html(c2, True)}{boat_badge_html(c3, True)}"
         pills.append(
             f'<span class="combo-pill">{badges}'
@@ -642,10 +694,10 @@ with tab2:
                             with c2:
                                 if ana_form:
                                     df_a = render_formation_panel("穴目フォーメーション", ana_form, ev_df, is_main=False)
-                                    combined_df = pd.concat([df_m, df_a], ignore_index=True)
+                                    combined_df = pd.concat([df_m, df_a], ignore_index=True).drop_duplicates(subset=["買い目"], keep="first").reset_index(drop=True)
                                 else:
                                     st.info("鉄板レース判定のため穴目は見送り（本線のみ）")
-                                    combined_df = df_m
+                                    combined_df = df_m.drop_duplicates(subset=["買い目"], keep="first").reset_index(drop=True)
                             save_predictions(
                                 row["hd"],
                                 row["jcd"],
