@@ -1,5 +1,5 @@
 import re
-import threading
+import time
 import warnings
 import requests
 import pandas as pd
@@ -18,18 +18,9 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
 
-_thread_local = threading.local()
-
-def _get_session() -> requests.Session:
-    if not hasattr(_thread_local, "session"):
-        sess = requests.Session()
-        sess.headers.update(HEADERS)
-        _thread_local.session = sess
-    return _thread_local.session
-
-def fetch_soup(url: str, timeout: float = 5.0) -> BeautifulSoup:
-    sess = _get_session()
-    res = sess.get(url, timeout=timeout)
+def fetch_soup(url: str) -> BeautifulSoup:
+    time.sleep(0.3)
+    res = requests.get(url, headers=HEADERS, timeout=12)
     res.raise_for_status()
     return BeautifulSoup(res.content, "lxml")
 
