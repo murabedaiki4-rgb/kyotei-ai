@@ -30,11 +30,26 @@ def get_racelist(hd: str, jcd: str, rno: int) -> dict:
     soup = fetch_soup(url)
 
     deadline = "不明"
-    for td in soup.select("table td"):
-        txt = td.get_text(strip=True)
-        if re.match(r"^\d{2}:\d{2}$", txt):
-            deadline = txt
+    # 1R〜12R一覧や締切行から該当レース(rno)の時刻を優先取得
+    for tr in soup.select("table tr"):
+        cells = [c.get_text(" ", strip=True) for c in tr.select("th, td")]
+        joined = " ".join(cells)
+        if re.search(rf"(?:^|\s){rno}R(?:\s|$)", joined) or (len(cells) >= 2 and cells[0] == str(rno)):
+            for c in cells:
+                m = re.search(r"\b(\d{2}:\d{2})\b", c)
+                if m:
+                    deadline = m.group(1)
+                    break
+        if deadline != "不明":
             break
+
+    # 見つからない場合のみヘッダ付近からフォールバック
+    if deadline == "不明":
+        for td in soup.select("table td"):
+            txt = td.get_text(strip=True)
+            if re.match(r"^\d{2}:\d{2}$", txt):
+                deadline = txt
+                break
 
     boats = []
     tbodies = soup.select("div.table1 table tbody.is-fs12")
@@ -47,25 +62,36 @@ def get_racelist(hd: str, jcd: str, rno: int) -> dict:
         name_el = tb.select_one("div.is-fs18 a")
         name = name_el.get_text(strip=True).replace("\u3000", " ") if name_el else f"選手{idx}"
 
-        nums = re.findall(r"\d+\.\d{2}", txt)
-        nat_win = float(nums[0]) if len(nums) > 0 else 5.0
-        nat_2ren = float(nums[1]) if len(nums) > 1 else 30.0
-        loc_win = float(nums[3]) if len(nums) > 3 else nat_win
-        mot_2ren = float(nums[6]) if len(nums) > 6 else 30.0
-
         st_m = re.search(r"F\d+\s+L\d+\s+(\d+\.\d{2})", txt)
         avg_st = float(st_m.group(1)) if st_m else 0.17
+
+        # tbody内の各tdテキストから勝率・2連率候補を抽出（平均STや体重などの混入を除外）
+        td_texts = [td.get_text(" ", strip=True) for td in tb.select("td")]
+        rate_vals = []
+        for t in td_texts:
+            if re.search(r"[FL]\d+", t):
+                continue
+            for num_str in re.findall(r"\d+\.\d{2}", t):
+                val = float(num_str)
+                if 0.0 <= val <= 100.0:
+                    rate_vals.append(val)
+
+        nat_win = rate_vals[0] if len(rate_vals) > 0 else 5.0
+        nat_2ren = rate_vals[1] if len(rate_vals) > 1 else 30.0
+        loc_win = rate_vals[2] if len(rate_vals) > 2 else nat_win
+        loc_2ren = rate_vals[3] if len(rate_vals) > 3 else nat_2ren
+        mot_2ren = rate_vals[5] if len(rate_vals) > 5 else (rate_vals[4] if len(rate_vals) > 4 else 30.0)
 
         boats.append({
             "枠番": idx,
             "登録番号": reg_no,
             "選手名": name,
             "級別": grade,
-            "全国勝率": nat_win,
-            "全国2連率": nat_2ren,
-            "当地勝率": loc_win,
-            "モーター2連率": mot_2ren,
-            "平均ST": avg_st,
+            "全国勝率": round(nat_win, 2),
+            "全国2連率": round(nat_2ren, 2),
+            "当地勝率": round(loc_win, 2),
+            "モーター2連率": round(mot_2ren, 2),
+            "平均ST": round(avg_st, 2),
         })
 
     return {"deadline": deadline, "boats": pd.DataFrame(boats)}
