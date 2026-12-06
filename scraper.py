@@ -30,20 +30,30 @@ def get_racelist(hd: str, jcd: str, rno: int) -> dict:
     soup = fetch_soup(url)
 
     deadline = "不明"
-    # 1R〜12R一覧や締切行から該当レース(rno)の時刻を優先取得
-    for tr in soup.select("table tr"):
-        cells = [c.get_text(" ", strip=True) for c in tr.select("th, td")]
-        joined = " ".join(cells)
-        if re.search(rf"(?:^|\s){rno}R(?:\s|$)", joined) or (len(cells) >= 2 and cells[0] == str(rno)):
-            for c in cells:
-                m = re.search(r"\b(\d{2}:\d{2})\b", c)
-                if m:
-                    deadline = m.group(1)
+    # 1R〜12Rが横並びになっている締切一覧テーブルから rno に対応する時刻を取得
+    for table in soup.select("table"):
+        rows = table.select("tr")
+        for r_idx, tr in enumerate(rows):
+            cells = [c.get_text(" ", strip=True) for c in tr.select("th, td")]
+            target_col = None
+            for c_idx, txt in enumerate(cells):
+                if re.fullmatch(rf"{rno}\s*R?", txt):
+                    target_col = c_idx
                     break
+            if target_col is not None:
+                for check_tr in rows[r_idx : min(r_idx + 3, len(rows))]:
+                    check_cells = [c.get_text(" ", strip=True) for c in check_tr.select("th, td")]
+                    if target_col < len(check_cells):
+                        m = re.search(r"\b(\d{2}:\d{2})\b", check_cells[target_col])
+                        if m:
+                            deadline = m.group(1)
+                            break
+            if deadline != "不明":
+                break
         if deadline != "不明":
             break
 
-    # 見つからない場合のみヘッダ付近からフォールバック
+    # 見つからない場合のフォールバック
     if deadline == "不明":
         for td in soup.select("table td"):
             txt = td.get_text(strip=True)
