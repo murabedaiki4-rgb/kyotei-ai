@@ -1,6 +1,7 @@
 import os
 import re
 import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import pandas as pd
@@ -281,12 +282,31 @@ def fetch_all_venues_daily_results(hd: str) -> pd.DataFrame:
     if not active_jcds:
         active_jcds = list(JCD_MAP.keys())
 
+    tasks = []
+    for jcd in active_jcds:
+        jcd_pad = str(jcd).zfill(2)
+        for rno in range(1, 13):
+            tasks.append((jcd_pad, rno))
+
+    results_map: dict[tuple[str, int], dict] = {}
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        future_to_key = {
+            executor.submit(get_race_result, str(hd), jcd_pad, rno): (jcd_pad, rno)
+            for jcd_pad, rno in tasks
+        }
+        for future in as_completed(future_to_key):
+            key = future_to_key[future]
+            try:
+                results_map[key] = future.result()
+            except Exception:
+                results_map[key] = {"finished": False}
+
     rows = []
     for jcd in active_jcds:
         jcd_pad = str(jcd).zfill(2)
         venue_name = JCD_MAP.get(jcd_pad, jcd_pad)
         for rno in range(1, 13):
-            res = get_race_result(hd, jcd_pad, rno)
+            res = results_map.get((jcd_pad, rno), {"finished": False})
             win_combo = res.get("combo", "未確定") if res.get("finished") else "未確定"
             payout = f"{res.get('payout', 0):,}円" if res.get("finished") else "-"
 
