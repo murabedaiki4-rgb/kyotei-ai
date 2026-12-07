@@ -522,8 +522,25 @@ def style_racelist_df(df: pd.DataFrame):
             pass
         return ""
 
+    fmt_map = {}
+    for col, spec in [
+        ("全国勝率", "{:.2f}"),
+        ("全国2連率", "{:.2f}"),
+        ("当地勝率", "{:.2f}"),
+        ("モーター2連率", "{:.2f}"),
+        ("平均ST", "{:.2f}"),
+        ("展示タイム", "{:.2f}"),
+        ("チルト", "{:.1f}"),
+        ("展示ST", "{:.2f}"),
+    ]:
+        if col in df.columns:
+            fmt_map[col] = spec
+
     target_cols = [col for col in ["枠番", "展示進入"] if col in df.columns]
-    return df.style.map(color_boat_cell, subset=target_cols)
+    styled = df.style.map(color_boat_cell, subset=target_cols)
+    if fmt_map:
+        styled = styled.format(fmt_map)
+    return styled
 
 @st.cache_resource
 def load_model():
