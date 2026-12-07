@@ -1,11 +1,16 @@
 ﻿name: Kyotei AI Auto Bot
 
 on:
+  schedule:
+    # JST 08:00〜22:55（UTC 23:00〜13:55）に5分おきに実行
+    - cron: '*/5 23 * * *'
+    - cron: '*/5 0-13 * * *'
   workflow_dispatch:
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -14,10 +19,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
 
       - name: Install dependencies
         run: |
-          pip install --upgrade pip
+          python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Run Auto Bot
