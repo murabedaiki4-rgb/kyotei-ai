@@ -56,6 +56,9 @@ def build_features(df_boats: pd.DataFrame, before_info: dict, jcd: str) -> pd.Da
     for col in FEATURE_COLS:
         df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0).astype(float)
 
+    df["枠番"] = df["枠番"].astype(int)
+    df["jcd"] = df["jcd"].astype(int)
+
     return df
 
 def get_active_jcds(hd: str) -> list:
