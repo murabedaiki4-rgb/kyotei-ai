@@ -17,18 +17,25 @@ from logger import (
 JST = ZoneInfo("Asia/Tokyo")
 MODEL_PATH = "kyotei_lgb_model.pkl"
 
-# app.py と完全に同じ公式ルール
 OFFICIAL_CONFIG = {
     "main_pts_min": 4,
     "main_pts_max": 8,
-    "main_max_odds": 60.0,
+    "main_max_odds": 60.00,
     "ana_pts_min": 4,
     "ana_pts_max": 8,
-    "ana_min_odds": 18.0,
-    "ana_max_odds": 180.0,
+    "ana_min_odds": 18.00,
+    "ana_max_odds": 180.00,
     "ana_min_ev": 1.15,
     "bet_unit": 100
 }
+
+def r2(val, default: float = 0.0) -> float:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return round(float(default), 2)
+    try:
+        return round(float(val), 2)
+    except Exception:
+        return round(float(default), 2)
 
 def expand_formation(f1: list[int], f2: list[int], f3: list[int]) -> list[str]:
     combos = []
@@ -39,7 +46,9 @@ def expand_formation(f1: list[int], f2: list[int], f3: list[int]) -> list[str]:
             for c in f3:
                 if c == a or c == b:
                     continue
-                combos.append(f"{a}-{b}-{c}")
+                combo = f"{a}-{b}-{c}"
+                if combo not in combos:
+                    combos.append(combo)
     return combos
 
 def build_best_formation(
@@ -48,10 +57,10 @@ def build_best_formation(
     max_pts: int = 8,
     exclude_combos: set | None = None,
     mode: str = "main",
-    min_odds: float = 1.0,
-    max_odds: float = 999.0,
-    main_sum_prob: float = 0.0,
-    ana_min_ev: float = 1.0
+    min_odds: float = 1.00,
+    max_odds: float = 999.00,
+    main_sum_prob: float = 0.00,
+    ana_min_ev: float = 1.00
 ) -> dict | None:
     if exclude_combos is None:
         exclude_combos = set()
@@ -65,9 +74,9 @@ def build_best_formation(
     if df.empty:
         return None
 
-    prob_map = dict(zip(df["買い目"], df["AI的中確率(%)"] / 100.0))
-    ev_map = dict(zip(df["買い目"], df["期待値(EV)"]))
-    odds_map = dict(zip(df["買い目"], df["直前オッズ"]))
+    prob_map = dict(zip(df["買い目"], df["AI的中確率(%)"].apply(r2) / 100.0))
+    ev_map = dict(zip(df["買い目"], df["期待値(EV)"].apply(r2)))
+    odds_map = dict(zip(df["買い目"], df["直前オッズ"].apply(r2)))
 
     boats = [1, 2, 3, 4, 5, 6]
     best_res = None
@@ -113,10 +122,10 @@ def build_best_formation(
                         "f3": f3,
                         "combos": combos,
                         "pts": pts,
-                        "sum_prob": sum_prob,
-                        "mean_ev": mean_ev,
-                        "min_odds": min_o,
-                        "max_odds": max_o
+                        "sum_prob": r2(sum_prob),
+                        "mean_ev": r2(mean_ev),
+                        "min_odds": r2(min_o),
+                        "max_odds": r2(max_o)
                     }
     return best_res
 
@@ -127,7 +136,7 @@ def generate_official_formations(ev_df: pd.DataFrame) -> tuple[dict | None, dict
         min_pts=cfg["main_pts_min"],
         max_pts=cfg["main_pts_max"],
         mode="main",
-        min_odds=1.0,
+        min_odds=1.00,
         max_odds=cfg["main_max_odds"]
     )
     ana_form = build_best_formation(
@@ -138,7 +147,7 @@ def generate_official_formations(ev_df: pd.DataFrame) -> tuple[dict | None, dict
         mode="ana",
         min_odds=cfg["ana_min_odds"],
         max_odds=cfg["ana_max_odds"],
-        main_sum_prob=main_form["sum_prob"] if main_form else 0.0,
+        main_sum_prob=main_form["sum_prob"] if main_form else 0.00,
         ana_min_ev=cfg["ana_min_ev"]
     )
     return main_form, ana_form
@@ -177,15 +186,15 @@ def predict_trifecta_ev(model_bundle, race_boats: pd.DataFrame, before_info: dic
                 p_thd_given_12 = prob_3[third] / denom3
                 combo_prob = prob_1[first] * p_sec_given_1st * p_thd_given_12
                 combo_str = f"{first}-{second}-{third}"
-                odd = odds_map.get(combo_str, 0.0)
-                ev = combo_prob * odd if odd > 0 else 0.0
+                odd = r2(odds_map.get(combo_str, 0.0))
+                ev = r2(combo_prob * odd) if odd > 0 else 0.00
 
                 rows.append({
                     "買い目": combo_str,
-                    "AI的中確率(%)": round(combo_prob * 100, 2),
+                    "AI的中確率(%)": r2(combo_prob * 100),
                     "直前オッズ": odd,
-                    "期待値(EV)": round(ev, 2),
-                    "1着AI確率(%)": round(prob_1[first] * 100, 1)
+                    "期待値(EV)": ev,
+                    "1着AI確率(%)": r2(prob_1[first] * 100)
                 })
 
     res_df = pd.DataFrame(rows)
@@ -214,18 +223,15 @@ def run_auto_bot(window_min_before: int = 12, window_min_after: int = 1, force_t
     hd = now.strftime("%Y%m%d")
     print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')} JST] 自動監視Bot起動 (hd={hd})")
 
-    # 1. まず未確定レースの着順・払戻金を自動確定
     try:
         settled_cnt = settle_results()
         print(f"  -> 結果確定更新: {settled_cnt} レース")
     except Exception as e:
         print(f"  -> 結果確定エラー: {e}")
 
-    # 2. モデルのロード
     with open(MODEL_PATH, "rb") as f:
         model_bundle = pickle.load(f)
 
-    # 3. 本日開催場の取得
     active_jcds = get_today_active_venues(hd)
     print(f"  -> 本日開催場 ({len(active_jcds)}場): {[JCD_MAP.get(j, j) for j in active_jcds]}")
 
@@ -246,17 +252,15 @@ def run_auto_bot(window_min_before: int = 12, window_min_after: int = 1, force_t
             dl_dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
             diff_min = (dl_dt - now).total_seconds() / 60.0
 
-            # 締切12分前〜締切1分前（GitHub Actionsの実行遅延を考慮した幅）のレースを対象
             if not force_test:
                 if not (window_min_after <= diff_min <= window_min_before):
                     continue
 
-            # すでに記録済みならスキップ（ロック厳守）
             existing = get_existing_prediction(hd, jcd, rno)
             if not existing.empty:
                 continue
 
-            print(f"  -> [対象] {venue_name} {rno}R (締切 {dl_str}, 残り {diff_min:.1f}分) 予想生成中...")
+            print(f"  -> [対象] {venue_name} {rno}R (締切 {dl_str}, 残り {diff_min:.2f}分) 予想生成中...")
             try:
                 race = get_racelist(hd, jcd, rno)
                 if not race or race["boats"].empty:
@@ -265,30 +269,36 @@ def run_auto_bot(window_min_before: int = 12, window_min_after: int = 1, force_t
                 before = get_beforeinfo(hd, jcd, rno)
                 ex_data = before.get("ex_data", {}) if isinstance(before, dict) else {}
                 if not ex_data:
-                    print(f"     展示情報未公開のためスキップ")
+                    print("     展示情報未公開のためスキップ")
                     continue
 
                 odds_map = get_odds3t(hd, jcd, rno)
                 if not odds_map:
-                    print(f"     3連単オッズ未取得のためスキップ")
+                    print("     3連単オッズ未取得のためスキップ")
                     continue
 
                 ev_df = predict_trifecta_ev(model_bundle, race["boats"], before, odds_map, jcd)
                 main_form, ana_form = generate_official_formations(ev_df)
 
-                target_combos = []
+                category_map: dict[str, str] = {}
+                target_combos: list[str] = []
                 if main_form:
-                    target_combos.extend(main_form["combos"])
+                    for c in main_form["combos"]:
+                        if c not in category_map:
+                            category_map[c] = "本線"
+                            target_combos.append(c)
                 if ana_form:
                     for c in ana_form["combos"]:
-                        if c not in target_combos:
+                        if c not in category_map:
+                            category_map[c] = "狙い目"
                             target_combos.append(c)
 
                 if not target_combos:
-                    print(f"     公式条件に合致する買い目なし")
+                    print("     公式条件に合致する買い目なし")
                     continue
 
                 picks_df = ev_df[ev_df["買い目"].isin(target_combos)].copy()
+                picks_df["区分"] = picks_df["買い目"].map(category_map).fillna("本線")
                 saved = save_predictions(
                     hd=hd,
                     jcd=jcd,
@@ -306,7 +316,6 @@ def run_auto_bot(window_min_before: int = 12, window_min_after: int = 1, force_t
             except Exception as e:
                 print(f"     ⚠️ {venue_name} {rno}R 処理エラー: {e}")
 
-            # テストモード時は1レースだけ記録して動作確認
             if force_test and recorded_races >= 1:
                 break
         if force_test and recorded_races >= 1:
