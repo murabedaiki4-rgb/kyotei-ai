@@ -12,7 +12,8 @@ from logger import (
     save_predictions,
     get_existing_prediction,
     settle_results,
-    get_venue_stats,
+    get_daily_venue_stats,
+    get_monthly_venue_stats,
     fetch_all_venues_daily_results
 )
 
@@ -20,6 +21,14 @@ JST = ZoneInfo("Asia/Tokyo")
 
 def now_jst() -> datetime:
     return datetime.now(JST)
+
+def r2(val, default: float = 0.0) -> float:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return round(float(default), 2)
+    try:
+        return round(float(val), 2)
+    except Exception:
+        return round(float(default), 2)
 
 st.set_page_config(page_title="競艇3連単期待値AI（公式フォーメーション予想）", layout="wide")
 
@@ -29,11 +38,11 @@ st.set_page_config(page_title="競艇3連単期待値AI（公式フォーメー�
 OFFICIAL_CONFIG = {
     "main_pts_min": 4,
     "main_pts_max": 8,
-    "main_max_odds": 60.0,
+    "main_max_odds": 60.00,
     "ana_pts_min": 4,
     "ana_pts_max": 8,
-    "ana_min_odds": 18.0,
-    "ana_max_odds": 180.0,
+    "ana_min_odds": 18.00,
+    "ana_max_odds": 180.00,
     "ana_min_ev": 1.15,
     "bet_unit": 100
 }
@@ -138,6 +147,9 @@ st.markdown("""
     box-shadow: 0 2px 4px rgba(0,0,0,0.05);
     flex: 1;
 }
+.nowrap-meta {
+    white-space: nowrap;
+}
 </style>
 """, unsafe_allow_html=True)
 
@@ -206,21 +218,21 @@ def _build_combos_df(combos: list, ev_df: pd.DataFrame, category: str) -> pd.Dat
             rows.append({
                 "買い目": combo_str,
                 "区分": category,
-                "AI的中確率(%)": float(r["AI的中確率(%)"]),
-                "直前オッズ": float(r["直前オッズ"]),
-                "期待値(EV)": float(r["期待値(EV)"]),
-                "1着AI確率(%)": float(r["1着AI確率(%)"]),
+                "AI的中確率(%)": r2(r["AI的中確率(%)"]),
+                "直前オッズ": r2(r["直前オッズ"]),
+                "期待値(EV)": r2(r["期待値(EV)"]),
+                "1着AI確率(%)": r2(r["1着AI確率(%)"]),
             })
         else:
             c1 = int(combo_str.split("-")[0])
             sub_1st = ev_df[ev_df["買い目"].str.startswith(f"{c1}-")] if not ev_df.empty else pd.DataFrame()
-            p1_val = float(sub_1st["1着AI確率(%)"].max()) if not sub_1st.empty else 0.0
+            p1_val = r2(sub_1st["1着AI確率(%)"].max()) if not sub_1st.empty else 0.00
             rows.append({
                 "買い目": combo_str,
                 "区分": category,
-                "AI的中確率(%)": 0.0,
-                "直前オッズ": 0.0,
-                "期待値(EV)": 0.0,
+                "AI的中確率(%)": 0.00,
+                "直前オッズ": 0.00,
+                "期待値(EV)": 0.00,
                 "1着AI確率(%)": p1_val,
             })
     return pd.DataFrame(rows)
@@ -231,9 +243,9 @@ def build_best_formation(
     max_pts: int,
     exclude_combos: set = None,
     mode: str = "main",
-    min_odds: float = 1.0,
-    max_odds: float = 60.0,
-    main_sum_prob: float = 0.0,
+    min_odds: float = 1.00,
+    max_odds: float = 60.00,
+    main_sum_prob: float = 0.00,
     ana_min_ev: float = 1.15
 ) -> dict:
     """先に1着・2着・3着のフォーメーション候補を決め、展開した買い目（combos）をそのまま返す"""
@@ -246,9 +258,9 @@ def build_best_formation(
 
     lookup = {
         str(r["買い目"]): {
-            "prob": float(r["AI的中確率(%)"]) / 100.0,
-            "odds": float(r["直前オッズ"]),
-            "ev": float(r["期待値(EV)"]),
+            "prob": r2(r["AI的中確率(%)"]) / 100.0,
+            "odds": r2(r["直前オッズ"]),
+            "ev": r2(r["期待値(EV)"]),
         }
         for _, r in valid_df.iterrows()
     }
@@ -320,10 +332,10 @@ def build_best_formation(
                                     "g3": sorted(list(g3)),
                                     "combos": combos,
                                     "count": len(combos),
-                                    "sum_prob": round(sum_prob * 100, 2),
-                                    "avg_ev": round(avg_ev, 2),
-                                    "min_odds": min(odds_list),
-                                    "max_odds": max(odds_list),
+                                    "sum_prob": r2(sum_prob * 100),
+                                    "avg_ev": r2(avg_ev),
+                                    "min_odds": r2(min(odds_list)),
+                                    "max_odds": r2(max(odds_list)),
                                 }
 
     if best_candidate is None:
@@ -351,10 +363,10 @@ def build_best_formation(
             "g3": sorted(list({int(c.split("-")[2]) for c in combos})),
             "combos": combos,
             "count": len(combos),
-            "sum_prob": round(sum(probs) * 100, 2) if probs else 0.0,
-            "avg_ev": round(sum(evs) / len(evs), 2) if evs else 0.0,
-            "min_odds": min(odds_list) if odds_list else 0.0,
-            "max_odds": max(odds_list) if odds_list else 0.0,
+            "sum_prob": r2(sum(probs) * 100) if probs else 0.00,
+            "avg_ev": r2(sum(evs) / len(evs)) if evs else 0.00,
+            "min_odds": r2(min(odds_list)) if odds_list else 0.00,
+            "max_odds": r2(max(odds_list)) if odds_list else 0.00,
         }
 
     if mode == "ana" and best_candidate is not None:
@@ -364,14 +376,14 @@ def build_best_formation(
     return best_candidate
 
 def generate_official_formations(ev_df: pd.DataFrame) -> tuple[dict, dict]:
-    """完全固定された公式ルールで本線・穴目フォーメーションを算出（重複ゼロ・オッズ帯厳密分離）"""
+    """完全固定された公式ルールで本線・狙い目フォーメーションを算出（重複ゼロ・オッズ帯厳密分離）"""
     cfg = OFFICIAL_CONFIG
     main_form = build_best_formation(
         ev_df,
         min_pts=cfg["main_pts_min"],
         max_pts=cfg["main_pts_max"],
         mode="main",
-        min_odds=1.0,
+        min_odds=1.00,
         max_odds=cfg["main_max_odds"]
     )
     ana_form = build_best_formation(
@@ -382,7 +394,7 @@ def generate_official_formations(ev_df: pd.DataFrame) -> tuple[dict, dict]:
         mode="ana",
         min_odds=cfg["ana_min_odds"],
         max_odds=cfg["ana_max_odds"],
-        main_sum_prob=main_form["sum_prob"] if main_form else 0.0,
+        main_sum_prob=main_form["sum_prob"] if main_form else 0.00,
         ana_min_ev=cfg["ana_min_ev"]
     )
     return main_form, ana_form
@@ -390,7 +402,7 @@ def generate_official_formations(ev_df: pd.DataFrame) -> tuple[dict, dict]:
 def render_formation_panel(title: str, form_data: dict, ev_df: pd.DataFrame, is_main: bool = True) -> pd.DataFrame:
     box_cls = "form-main" if is_main else "form-ana"
     tag_color = "#1d4ed8" if is_main else "#b45309"
-    category = "本線" if is_main else "穴目"
+    category = "本線" if is_main else "狙い目"
 
     combos = list(form_data["combos"])
     sub_df = _build_combos_df(combos, ev_df, category)
@@ -403,10 +415,10 @@ def render_formation_panel(title: str, form_data: dict, ev_df: pd.DataFrame, is_
 
     panel_html = (
         f'<div class="form-box {box_cls}">'
-        f'<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">'
+        f'<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">'
         f'<div style="font-size:18px; font-weight:900; color:{tag_color};">{title} 【{notation}】（計 {len(combos)}点）</div>'
         f'<div style="font-size:13px; font-weight:700; color:#334155;">'
-        f'合成的中率: <b>{form_data["sum_prob"]:.2f}%</b> ／ 平均EV: <b>{form_data["avg_ev"]:.2f}</b> ／ オッズ帯: <b>{form_data["min_odds"]:.1f}〜{form_data["max_odds"]:.1f}倍</b>'
+        f'合成的中率: <b>{r2(form_data["sum_prob"]):.2f}%</b> ／ 平均EV: <b>{r2(form_data["avg_ev"]):.2f}</b> ／ オッズ帯: <b>{r2(form_data["min_odds"]):.2f}〜{r2(form_data["max_odds"]):.2f}倍</b>'
         f'</div></div>'
         f'<div class="form-row"><div class="form-label">1着</div><div>{b1_html}</div></div>'
         f'<div class="form-row"><div class="form-label">2着</div><div>{b2_html}</div></div>'
@@ -422,29 +434,42 @@ def render_formation_panel(title: str, form_data: dict, ev_df: pd.DataFrame, is_
         badges = f"{boat_badge_html(c1, True)}{boat_badge_html(c2, True)}{boat_badge_html(c3, True)}"
         pills.append(
             f'<span class="combo-pill">{badges}'
-            f'<span style="margin-left:6px; font-weight:700; color:#0f172a;">{float(r["直前オッズ"]):.1f}倍</span>'
-            f'<span style="margin-left:5px; font-size:12px; color:#0284c7;">(EV {float(r["期待値(EV)"]):.2f})</span>'
+            f'<span style="margin-left:6px; font-weight:700; color:#0f172a;">{r2(r["直前オッズ"]):.2f}倍</span>'
+            f'<span style="margin-left:5px; font-size:12px; color:#0284c7;">(EV {r2(r["期待値(EV)"]):.2f})</span>'
             f'</span>'
         )
     st.markdown(f'<div style="margin-bottom:18px;">{"".join(pills)}</div>', unsafe_allow_html=True)
     return sub_df
 
-def render_locked_saved_picks(saved_df: pd.DataFrame):
-    combos = [str(c) for c in saved_df["買い目"].tolist()]
+def _render_single_locked_group(title: str, group_df: pd.DataFrame, rec_time: str, is_main: bool = True):
+    box_cls = "form-main" if is_main else "form-ana"
+    tag_color = "#1d4ed8" if is_main else "#b45309"
+
+    combos = [str(c) for c in group_df["買い目"].tolist()]
     g1 = sorted(list({int(c.split("-")[0]) for c in combos}))
     g2 = sorted(list({int(c.split("-")[1]) for c in combos}))
     g3 = sorted(list({int(c.split("-")[2]) for c in combos}))
     b1_html = "".join([boat_badge_html(b) for b in g1])
     b2_html = "".join([boat_badge_html(b) for b in g2])
     b3_html = "".join([boat_badge_html(b) for b in g3])
-    rec_time = saved_df.iloc[0]["記録日時"]
+
+    probs = [r2(p) / 100.0 for p in group_df["AI的中確率(%)"].tolist()]
+    evs = [r2(e) for e in group_df["期待値(EV)"].tolist()]
+    odds_list = [r2(o) for o in group_df["直前オッズ"].tolist() if r2(o) > 0]
+
+    sum_prob = r2(sum(probs) * 100)
+    avg_ev = r2(sum(evs) / len(evs)) if evs else 0.00
+    min_o = r2(min(odds_list)) if odds_list else 0.00
+    max_o = r2(max(odds_list)) if odds_list else 0.00
+    notation = f"{''.join(map(str, g1))} - {''.join(map(str, g2))} - {''.join(map(str, g3))}"
 
     panel_html = (
-        f'<div class="form-box form-main">'
-        f'<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">'
-        f'<div style="font-size:18px; font-weight:900; color:#1d4ed8;">🔒 公式確定記録済み買い目（計 {len(combos)}点・完全ロック）</div>'
-        f'<div style="font-size:13px; font-weight:700; color:#334155;">公式確定日時: <b>{rec_time}</b></div>'
-        f'</div>'
+        f'<div class="form-box {box_cls}">'
+        f'<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">'
+        f'<div style="font-size:18px; font-weight:900; color:{tag_color};">🔒 {title} 【{notation}】（計 {len(combos)}点）</div>'
+        f'<div style="font-size:12px; font-weight:700; color:#334155;">'
+        f'合成的中率: <b>{sum_prob:.2f}%</b> ／ 平均EV: <b>{avg_ev:.2f}</b> ／ オッズ: <b>{min_o:.2f}〜{max_o:.2f}倍</b> ／ <span class="nowrap-meta">確定: <b>{rec_time}</b></span>'
+        f'</div></div>'
         f'<div class="form-row"><div class="form-label">1着</div><div>{b1_html}</div></div>'
         f'<div class="form-row"><div class="form-label">2着</div><div>{b2_html}</div></div>'
         f'<div class="form-row"><div class="form-label">3着</div><div>{b3_html}</div></div>'
@@ -452,17 +477,42 @@ def render_locked_saved_picks(saved_df: pd.DataFrame):
     )
     st.markdown(panel_html, unsafe_allow_html=True)
 
+    disp_df = group_df.sort_values("期待値(EV)", ascending=False)
     pills = []
-    for _, r in saved_df.iterrows():
+    for _, r in disp_df.iterrows():
         c1, c2, c3 = map(int, str(r["買い目"]).split("-"))
         badges = f"{boat_badge_html(c1, True)}{boat_badge_html(c2, True)}{boat_badge_html(c3, True)}"
         pills.append(
             f'<span class="combo-pill">{badges}'
-            f'<span style="margin-left:6px; font-weight:700; color:#0f172a;">{float(r["直前オッズ"]):.1f}倍</span>'
-            f'<span style="margin-left:5px; font-size:12px; color:#0284c7;">(EV {float(r["期待値(EV)"]):.2f})</span>'
+            f'<span style="margin-left:6px; font-weight:700; color:#0f172a;">{r2(r["直前オッズ"]):.2f}倍</span>'
+            f'<span style="margin-left:5px; font-size:12px; color:#0284c7;">(EV {r2(r["期待値(EV)"]):.2f})</span>'
             f'</span>'
         )
     st.markdown(f'<div style="margin-bottom:18px;">{"".join(pills)}</div>', unsafe_allow_html=True)
+
+def render_locked_saved_picks(saved_df: pd.DataFrame):
+    """確定ロック後も本線・狙い目を混ぜずに別々のフォーメーションで表示"""
+    if saved_df.empty:
+        return
+    rec_time = str(saved_df.iloc[0]["記録日時"])
+    cat_series = saved_df["区分"].astype(str).str.strip() if "区分" in saved_df.columns else pd.Series(["本線"] * len(saved_df), index=saved_df.index)
+    cat_series = cat_series.replace("", "本線")
+
+    main_df = saved_df[cat_series == "本線"]
+    ana_df = saved_df[cat_series.isin(["狙い目", "穴目"])]
+
+    if not main_df.empty and not ana_df.empty:
+        col_m, col_a = st.columns(2)
+        with col_m:
+            _render_single_locked_group("本線フォーメーション（確定ロック）", main_df, rec_time, is_main=True)
+        with col_a:
+            _render_single_locked_group("狙い目フォーメーション（確定ロック）", ana_df, rec_time, is_main=False)
+    elif not main_df.empty:
+        _render_single_locked_group("本線フォーメーション（確定ロック）", main_df, rec_time, is_main=True)
+    elif not ana_df.empty:
+        _render_single_locked_group("狙い目フォーメーション（確定ロック）", ana_df, rec_time, is_main=False)
+    else:
+        _render_single_locked_group("公式確定買い目（確定ロック）", saved_df, rec_time, is_main=True)
 
 def style_racelist_df(df: pd.DataFrame):
     def color_boat_cell(val):
@@ -523,15 +573,15 @@ def predict_trifecta_ev(model_bundle, race_boats: pd.DataFrame, before_info: dic
                 p_thd_given_12 = prob_3[third] / denom3
                 combo_prob = prob_1[first] * p_sec_given_1st * p_thd_given_12
                 combo_str = f"{first}-{second}-{third}"
-                odd = odds_map.get(combo_str, 0.0)
-                ev = combo_prob * odd if odd > 0 else 0.0
+                odd = r2(odds_map.get(combo_str, 0.0))
+                ev = r2(combo_prob * odd) if odd > 0 else 0.00
 
                 rows.append({
                     "買い目": combo_str,
-                    "AI的中確率(%)": round(combo_prob * 100, 2),
+                    "AI的中確率(%)": r2(combo_prob * 100),
                     "直前オッズ": odd,
-                    "期待値(EV)": round(ev, 2),
-                    "1着AI確率(%)": round(prob_1[first] * 100, 1)
+                    "期待値(EV)": ev,
+                    "1着AI確率(%)": r2(prob_1[first] * 100)
                 })
 
     res_df = pd.DataFrame(rows)
@@ -549,9 +599,9 @@ with st.sidebar:
     st.markdown("<div style='text-align:center; font-weight:bold; color:#0284c7; margin-bottom:12px;'>AIレーサーナビ：ボットちゃん</div>", unsafe_allow_html=True)
     st.header("公式AI基準ルール（固定）")
     st.markdown(f"""
-- **本線フォーメーション:** {OFFICIAL_CONFIG['main_pts_min']}〜{OFFICIAL_CONFIG['main_pts_max']}点（〜{OFFICIAL_CONFIG['main_max_odds']:.0f}倍）
-- **穴目フォーメーション:** {OFFICIAL_CONFIG['ana_pts_min']}〜{OFFICIAL_CONFIG['ana_pts_max']}点（{OFFICIAL_CONFIG['ana_min_odds']:.0f}〜{OFFICIAL_CONFIG['ana_max_odds']:.0f}倍）
-- **穴目採用基準:** 平均EV {OFFICIAL_CONFIG['ana_min_ev']:.2f}以上
+- **本線フォーメーション:** {OFFICIAL_CONFIG['main_pts_min']}〜{OFFICIAL_CONFIG['main_pts_max']}点（〜{OFFICIAL_CONFIG['main_max_odds']:.2f}倍）
+- **狙い目フォーメーション:** {OFFICIAL_CONFIG['ana_pts_min']}〜{OFFICIAL_CONFIG['ana_pts_max']}点（{OFFICIAL_CONFIG['ana_min_odds']:.2f}〜{OFFICIAL_CONFIG['ana_max_odds']:.2f}倍）
+- **狙い目採用基準:** 平均EV {OFFICIAL_CONFIG['ana_min_ev']:.2f}以上
 - **1点あたり投資額:** {OFFICIAL_CONFIG['bet_unit']}円
 - **記録タイミング:** 締切2〜7分前に自動ロック
     """)
@@ -562,11 +612,12 @@ with st.sidebar:
     legend_html = "".join([boat_badge_html(i) for i in range(1, 7)])
     st.markdown(legend_html, unsafe_allow_html=True)
 
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "1. レース買い目確認（公式ロック）",
     "2. 〆切5分前 自動監視",
-    "3. 競艇場別 AI回収率・成績",
-    "4. 本日の全場結果＆的中判定"
+    "3. 本日のAI回収率・成績",
+    "4. 本日の全場結果＆的中判定",
+    "5. 場別・過去1ヶ月成績"
 ])
 
 # --- タブ1：公式買い目確認（閲覧専用・ログ改ざん防止） ---
@@ -587,7 +638,7 @@ with tab1:
         existing_df = get_existing_prediction(hd, jcd, rno)
 
         if not existing_df.empty:
-            render_mascot("このレースは締切直前の公式買い目が確定記録済みだよ！誰が見ても変わらない完全ロック買い目を表示するね。")
+            render_mascot("このレースは締切直前の公式買い目が確定記録済みだよ！本線と狙い目を分けて表示するね。")
             render_locked_saved_picks(existing_df)
         else:
             with st.spinner("直前情報・オッズ取得＆公式フォーメーション算出中..."):
@@ -602,7 +653,7 @@ with tab1:
                         ex_df = pd.DataFrame.from_dict(before["ex_data"], orient="index").reset_index().rename(columns={"index": "枠番"})
                         merged = pd.merge(race["boats"], ex_df, on="枠番", how="left")
 
-                        st.subheader(f"{selected_jcd} {rno}R（締切: {race['deadline']} / 風速: {before['wind_speed']}m / 波高: {before['wave_height']}cm）")
+                        st.subheader(f"{selected_jcd} {rno}R（締切: {race['deadline']} / 風速: {r2(before['wind_speed']):.2f}m / 波高: {r2(before['wave_height']):.2f}cm）")
                         st.dataframe(style_racelist_df(merged), width="stretch", hide_index=True)
 
                         if not odds:
@@ -616,16 +667,16 @@ with tab1:
                                 if ana_form:
                                     total_pts = main_form["count"] + ana_form["count"]
                                     render_mascot(
-                                        f"リアルタイム試算！本線 <b>{main_form['count']}点</b> ＋ 穴目 <b>{ana_form['count']}点</b>（合計 {total_pts}点）の二段構えだよ！"
+                                        f"リアルタイム試算！本線 <b>{main_form['count']}点</b> ＋ 狙い目 <b>{ana_form['count']}点</b>（合計 {total_pts}点）の二段構えだよ！"
                                     )
                                     col_m, col_a = st.columns(2)
                                     with col_m:
                                         render_formation_panel("本線フォーメーション（プレビュー）", main_form, ev_df, is_main=True)
                                     with col_a:
-                                        render_formation_panel("穴目フォーメーション（プレビュー）", ana_form, ev_df, is_main=False)
+                                        render_formation_panel("狙い目フォーメーション（プレビュー）", ana_form, ev_df, is_main=False)
                                 else:
                                     render_mascot(
-                                        f"ガチガチの鉄板レース判定！穴目の期待値が薄いから無理せず<b>【本線 {main_form['count']}点のみ】</b>で勝負するよ！"
+                                        f"ガチガチの鉄板レース判定！狙い目の期待値が薄いから無理せず<b>【本線 {main_form['count']}点のみ】</b>で勝負するよ！"
                                     )
                                     col_m, col_a = st.columns(2)
                                     with col_m:
@@ -633,14 +684,23 @@ with tab1:
                                     with col_a:
                                         st.markdown(
                                             '<div class="form-box form-skip">'
-                                            '<div style="font-size:18px; font-weight:900; margin-bottom:8px;">穴目（ねらい目）フォーメーション 【見送り】</div>'
-                                            '<div style="font-size:14px;">本線決着の確率が高く、穴目ゾーンに期待値基準を満たす買い目がないため、無駄打ち防止のため穴目は出しません。</div>'
+                                            '<div style="font-size:18px; font-weight:900; margin-bottom:8px;">狙い目フォーメーション 【見送り】</div>'
+                                            '<div style="font-size:14px;">本線決着の確率が高く、狙い目ゾーンに期待値基準を満たす買い目がないため、無駄打ち防止のため狙い目は出しません。</div>'
                                             '</div>',
                                             unsafe_allow_html=True
                                         )
 
                             with st.expander("全120通りのAI確率・期待値一覧を見る"):
-                                st.dataframe(ev_df, width="stretch", hide_index=True)
+                                st.dataframe(
+                                    ev_df.style.format({
+                                        "AI的中確率(%)": "{:.2f}",
+                                        "直前オッズ": "{:.2f}",
+                                        "期待値(EV)": "{:.2f}",
+                                        "1着AI確率(%)": "{:.2f}"
+                                    }),
+                                    width="stretch",
+                                    hide_index=True
+                                )
                 except Exception as e:
                     st.error(f"エラー: {e}")
 
@@ -653,7 +713,7 @@ with tab2:
         with st.spinner("公式番組表アーカイブから全場スケジュールを一括取得中..."):
             schedule = get_daily_schedule_fast(today_hd)
             st.session_state["schedule"] = pd.DataFrame(schedule)
-            st.success(f"全{len(schedule)}レースの締切時刻を0.5秒で取得しました！")
+            st.success(f"全{len(schedule)}レースの締切時刻を取得しました！")
 
     if "schedule" in st.session_state and not st.session_state["schedule"].empty:
         sched_df = st.session_state["schedule"]
@@ -663,18 +723,18 @@ with tab2:
         target_races = []
         for _, row in sched_df.iterrows():
             try:
-                hh, mm = map(int, row["締切時刻"].split(":"))
+                hh, mm = map(int, str(row["締切時刻"]).split(":"))
                 dl_dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
                 diff_min = (dl_dt - now).total_seconds() / 60.0
                 if 2.0 <= diff_min <= 7.0:
-                    target_races.append((row, round(diff_min, 1)))
+                    target_races.append((row, r2(diff_min)))
             except Exception:
                 pass
 
         if target_races:
             st.subheader(f"現在 〆切直前（2〜7分前）のレース: {len(target_races)}件")
             for row, rem_min in target_races:
-                st.markdown(f"### {row['場名']} {row['R']}R（締切 {row['締切時刻']} / 残り約 {rem_min} 分）")
+                st.markdown(f"### {row['場名']} {row['R']}R（締切 {row['締切時刻']} / 残り約 {rem_min:.2f} 分）")
                 existing_df = get_existing_prediction(row["hd"], row["jcd"], int(row["R"]))
                 if not existing_df.empty:
                     render_locked_saved_picks(existing_df)
@@ -693,10 +753,10 @@ with tab2:
                                 df_m = render_formation_panel("本線フォーメーション", main_form, ev_df, is_main=True)
                             with c2:
                                 if ana_form:
-                                    df_a = render_formation_panel("穴目フォーメーション", ana_form, ev_df, is_main=False)
+                                    df_a = render_formation_panel("狙い目フォーメーション", ana_form, ev_df, is_main=False)
                                     combined_df = pd.concat([df_m, df_a], ignore_index=True).drop_duplicates(subset=["買い目"], keep="first").reset_index(drop=True)
                                 else:
-                                    st.info("鉄板レース判定のため穴目は見送り（本線のみ）")
+                                    st.info("鉄板レース判定のため狙い目は見送り（本線のみ）")
                                     combined_df = df_m.drop_duplicates(subset=["買い目"], keep="first").reset_index(drop=True)
                             save_predictions(
                                 row["hd"],
@@ -715,38 +775,51 @@ with tab2:
             time.sleep(30)
             st.rerun()
 
-# --- タブ3：競艇場別 AI回収率・成績照合 ---
+# --- タブ3：本日のAI回収率・成績照合（当日分専用・自動更新対応） ---
 with tab3:
-    render_mascot("公式確定記録された買い目と、実際のレース結果・払戻金を照合して、競艇場ごとの回収率を集計するよ！")
+    today_hd_str = now_jst().strftime("%Y%m%d")
+    render_mascot(f"本日（{today_hd_str}）に確定記録された公式買い目と、最新レース結果・払戻金を自動照合して当日の的中率・回収率を表示するよ！")
 
-    if st.button("公式サイトの最新結果と照合して回収率を更新する", type="primary"):
-        with st.spinner("未確定レースの結果・払戻金を公式サイトから取得中..."):
+    # 前回更新から60秒以上経っている、または未取得の場合は自動で照合・更新を実行
+    last_t3_sync = st.session_state.get("last_t3_sync", 0.0)
+    manual_sync = st.button("今すぐ最新結果と照合・再集計する", type="primary")
+
+    if manual_sync or (time.time() - last_t3_sync > 60.0) or ("t3_data" not in st.session_state):
+        with st.spinner("本日の確定レース結果と照合中..."):
             updated = settle_results()
-            st.success(f"新たに {updated} レース分の結果を確定・照合しました！")
+            if manual_sync and updated > 0:
+                st.success(f"新たに {updated} レース分の結果を確定・照合しました！")
+            venue_df, day_logs = get_daily_venue_stats(today_hd_str)
+            st.session_state["t3_data"] = (venue_df, day_logs)
+            st.session_state["last_t3_sync"] = time.time()
 
-    venue_df, all_logs = get_venue_stats()
+    venue_df, day_logs = st.session_state.get("t3_data", (pd.DataFrame(), pd.DataFrame()))
 
-    if all_logs.empty:
-        st.info("まだ公式買い目ログがありません。「2. 〆切5分前 自動監視」で記録が蓄積されるとここに集計されます。")
+    if day_logs.empty:
+        st.info("本日の公式買い目ログはまだありません。「2. 〆切5分前 自動監視」で記録が蓄積されるとここに当日の集計が表示されます。")
     else:
-        unsettled_cnt = len(all_logs[~all_logs["確定済"]][["hd", "jcd", "rno"]].drop_duplicates())
-        st.caption(f"記録済み総買い目数: {len(all_logs)}点（結果待ちレース数: {unsettled_cnt}レース）")
+        unsettled_cnt = len(day_logs[~day_logs["確定済"]][["hd", "jcd", "rno"]].drop_duplicates())
+        st.caption(f"本日の記録済み総買い目数: {len(day_logs)}点（結果待ちレース数: {unsettled_cnt}レース）")
 
         if not venue_df.empty:
+            total_races = int(venue_df["予想レース数"].sum())
+            hit_races = int(venue_df["的中レース数"].sum())
+            total_hit_rate = r2(hit_races / total_races * 100) if total_races > 0 else 0.00
             total_bet = int(venue_df["総投資額"].sum())
             total_pay = int(venue_df["総払戻額"].sum())
-            total_roi = round(total_pay / total_bet * 100, 2) if total_bet > 0 else 0.00
+            total_roi = r2(total_pay / total_bet * 100) if total_bet > 0 else 0.00
 
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("全場トータル回収率", f"{total_roi:.2f} %", delta=f"{total_roi - 100.0:+.2f} %")
-            m2.metric("トータル収支", f"{total_pay - total_bet:+,} 円")
-            m3.metric("総投資額", f"{total_bet:,} 円")
-            m4.metric("総払戻額", f"{total_pay:,} 円")
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("本日の的中率", f"{total_hit_rate:.2f} %", f"{hit_races}/{total_races} R")
+            m2.metric("本日の回収率", f"{total_roi:.2f} %", delta=f"{total_roi - 100.00:+.2f} %")
+            m3.metric("本日の収支", f"{total_pay - total_bet:+,} 円")
+            m4.metric("総投資額", f"{total_bet:,} 円")
+            m5.metric("総払戻額", f"{total_pay:,} 円")
 
-            st.subheader("競艇場別 AI成績ランキング（回収率順）")
+            st.subheader("本日の競艇場別 AI成績（回収率順）")
 
             def style_roi(val):
-                if val >= 100.0:
+                if r2(val) >= 100.00:
                     return "background-color: #dcfce7; color: #166534; font-weight: 800;"
                 return "background-color: #fee2e2; color: #991b1b; font-weight: 600;"
 
@@ -766,12 +839,12 @@ with tab3:
             )
             st.dataframe(styled_venue, width="stretch", hide_index=True)
         else:
-            st.info("結果確定済みのレースがまだありません。レース終了後に上の「公式サイトの最新結果と照合して回収率を更新する」ボタンを押してください。")
+            st.info("本日の結果確定済みレースがまだありません。レース確定後に自動で的中率・回収率が反映されます。")
 
-        with st.expander("全買い目ログ履歴（的中・不的中詳細）"):
-            disp_logs = all_logs.sort_values("記録日時", ascending=False).style.format({
+        with st.expander("本日の全買い目ログ履歴（的中・不的中詳細）"):
+            disp_logs = day_logs.sort_values("記録日時", ascending=False).style.format({
                 "AI的中確率(%)": "{:.2f}",
-                "直前オッズ": "{:.1f}",
+                "直前オッズ": "{:.2f}",
                 "期待値(EV)": "{:.2f}",
                 "投資額": "{:,}",
                 "払戻金": "{:,}"
@@ -819,3 +892,90 @@ with tab4:
                 pred_cnt = (v_sub["AI予想点数"] != "－").sum()
                 st.subheader(f"🚤 ボートレース{v}（AI予想: {pred_cnt}R ／ 🎯的中: {hit_cnt}R）")
                 st.dataframe(v_sub.style.map(style_hit_cell, subset=["AI的中判定"]), width="stretch", hide_index=True)
+
+# --- タブ5：場別・過去1ヶ月成績（日別詳細付き） ---
+with tab5:
+    render_mascot("過去1ヶ月間（30日間）の競艇場別トータル的中率・回収率と、各場の毎日（日別）の的中率推移をチェックできるよ！")
+
+    refresh_t5 = st.button("過去1ヶ月成績を更新する", type="primary")
+    if refresh_t5 or ("t5_data" not in st.session_state):
+        with st.spinner("過去30日間の確定ログを集計中..."):
+            m_venue_df, m_daily_df = get_monthly_venue_stats(days=30)
+            st.session_state["t5_data"] = (m_venue_df, m_daily_df)
+
+    m_venue_df, m_daily_df = st.session_state.get("t5_data", (pd.DataFrame(), pd.DataFrame()))
+
+    if m_venue_df.empty:
+        st.info("過去1ヶ月間の確定済みレースデータがありません。")
+    else:
+        m_total_races = int(m_venue_df["予想レース数"].sum())
+        m_hit_races = int(m_venue_df["的中レース数"].sum())
+        m_hit_rate = r2(m_hit_races / m_total_races * 100) if m_total_races > 0 else 0.00
+        m_total_bet = int(m_venue_df["総投資額"].sum())
+        m_total_pay = int(m_venue_df["総払戻額"].sum())
+        m_roi = r2(m_total_pay / m_total_bet * 100) if m_total_bet > 0 else 0.00
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("過去1ヶ月 全場的中率", f"{m_hit_rate:.2f} %", f"{m_hit_races}/{m_total_races} R")
+        c2.metric("過去1ヶ月 全場回収率", f"{m_roi:.2f} %", delta=f"{m_roi - 100.00:+.2f} %")
+        c3.metric("過去1ヶ月 トータル収支", f"{m_total_pay - m_total_bet:+,} 円")
+        c4.metric("過去1ヶ月 総投資額", f"{m_total_bet:,} 円")
+
+        st.subheader("競艇場別 過去1ヶ月トータル成績一覧")
+
+        def style_roi_t5(val):
+            if r2(val) >= 100.00:
+                return "background-color: #dcfce7; color: #166534; font-weight: 800;"
+            return "background-color: #fee2e2; color: #991b1b; font-weight: 600;"
+
+        styled_m_venue = (
+            m_venue_df.style
+            .map(style_roi_t5, subset=["回収率(%)"])
+            .format({
+                "予想レース数": "{:,}",
+                "購入総点数": "{:,}",
+                "的中レース数": "{:,}",
+                "総投資額": "{:,}",
+                "総払戻額": "{:,}",
+                "レース的中率(%)": "{:.2f}",
+                "回収率(%)": "{:.2f}",
+                "収支(円)": "{:+,}"
+            })
+        )
+        st.dataframe(styled_m_venue, width="stretch", hide_index=True)
+
+        st.markdown("---")
+        st.subheader("詳細：競艇場ごとの日別（毎日）的中率・回収率推移")
+        venue_choices = ["全場まとめ"] + m_venue_df["競艇場"].tolist()
+        sel_v = st.selectbox("詳細を見る競艇場を選択", venue_choices, key="t5_venue_select")
+
+        if sel_v == "全場まとめ":
+            detail_df = m_daily_df.copy()
+        else:
+            detail_df = m_daily_df[m_daily_df["競艇場"] == sel_v].copy()
+
+        if detail_df.empty:
+            st.info("該当する日別データがありません。")
+        else:
+            # 日付を見やすく YYYY-MM-DD に整形
+            detail_df["開催日"] = detail_df["hd"].apply(
+                lambda x: f"{str(x)[:4]}-{str(x)[4:6]}-{str(x)[6:8]}" if len(str(x)) == 8 else str(x)
+            )
+            cols_order = ["開催日", "競艇場", "予想レース数", "購入総点数", "的中レース数", "レース的中率(%)", "回収率(%)", "総投資額", "総払戻額", "収支(円)"]
+            detail_df = detail_df[cols_order]
+
+            styled_detail = (
+                detail_df.style
+                .map(style_roi_t5, subset=["回収率(%)"])
+                .format({
+                    "予想レース数": "{:,}",
+                    "購入総点数": "{:,}",
+                    "的中レース数": "{:,}",
+                    "レース的中率(%)": "{:.2f}",
+                    "回収率(%)": "{:.2f}",
+                    "総投資額": "{:,}",
+                    "総払戻額": "{:,}",
+                    "収支(円)": "{:+,}"
+                })
+            )
+            st.dataframe(styled_detail, width="stretch", hide_index=True)

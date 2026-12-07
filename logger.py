@@ -2,7 +2,7 @@ import os
 import re
 import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import pandas as pd
 import gspread
@@ -16,7 +16,7 @@ LOCAL_KEY_PATH = "service_account.json"
 
 COLUMNS = [
     "記録日時", "hd", "jcd", "競艇場", "rno",
-    "買い目", "AI的中確率(%)", "直前オッズ", "期待値(EV)",
+    "区分", "買い目", "AI的中確率(%)", "直前オッズ", "期待値(EV)",
     "投資額", "確定済", "着順結果", "的中", "払戻金"
 ]
 
@@ -24,6 +24,34 @@ SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive"
 ]
+
+def _to_float2(val, default: float = 0.0) -> float:
+    """あらゆる入力を安全なfloatに変換し、小数点2位に丸める"""
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return round(float(default), 2)
+    s = str(val).strip().translate(str.maketrans("０１２３４５６７８９．－＋", "0123456789.-+"))
+    s = s.replace(",", "").replace("%", "").strip()
+    if s == "" or s.lower() in {"nan", "none", "null", "-"}:
+        return round(float(default), 2)
+    try:
+        num = float(s)
+        if pd.isna(num) or not pd.api.types.is_number(num):
+            return round(float(default), 2)
+        return round(float(num), 2)
+    except Exception:
+        return round(float(default), 2)
+
+def _to_int(val, default: int = 0) -> int:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return int(default)
+    s = str(val).strip().translate(str.maketrans("０１２３４５６７８９－＋", "0123456789-+"))
+    s = s.replace(",", "").strip()
+    if s == "" or s.lower() in {"nan", "none", "null", "-"}:
+        return int(default)
+    try:
+        return int(float(s))
+    except Exception:
+        return int(default)
 
 def _get_worksheet():
     """ローカルのJSONキー、環境変数、またはStreamlit Secretsから認証してシートを取得"""
@@ -65,9 +93,14 @@ def _read_all_df(ws=None) -> pd.DataFrame:
             ws.append_row(COLUMNS, value_input_option="RAW")
         return pd.DataFrame(columns=COLUMNS)
 
-    header = records[0]
+    header = [str(h).strip() for h in records[0]]
     rows = records[1:]
-    df = pd.DataFrame(rows, columns=header)
+    normalized_rows = []
+    for r in rows:
+        padded = list(r) + [""] * max(0, len(header) - len(r))
+        normalized_rows.append(padded[:len(header)])
+
+    df = pd.DataFrame(normalized_rows, columns=header)
     for col in COLUMNS:
         if col not in df.columns:
             df[col] = ""
@@ -78,14 +111,16 @@ def _read_all_df(ws=None) -> pd.DataFrame:
 
     df["hd"] = df["hd"].astype(str).str.strip()
     df["jcd"] = df["jcd"].astype(str).str.strip().str.zfill(2)
-    df["rno"] = pd.to_numeric(df["rno"], errors="coerce").fillna(0).astype(int)
-    df["AI的中確率(%)"] = pd.to_numeric(df["AI的中確率(%)"], errors="coerce").fillna(0.0)
-    df["直前オッズ"] = pd.to_numeric(df["直前オッズ"], errors="coerce").fillna(0.0)
-    df["期待値(EV)"] = pd.to_numeric(df["期待値(EV)"], errors="coerce").fillna(0.0)
-    df["投資額"] = pd.to_numeric(df["投資額"], errors="coerce").fillna(0).astype(int)
-    df["払戻金"] = pd.to_numeric(df["払戻金"], errors="coerce").fillna(0).astype(int)
-    df["確定済"] = df["確定済"].astype(str).str.upper().isin(["TRUE", "1", "YES"])
-    df["的中"] = df["的中"].astype(str).str.upper().isin(["TRUE", "1", "YES"])
+    df["rno"] = df["rno"].apply(lambda x: _to_int(x, 0))
+    df["区分"] = df["区分"].astype(str).str.strip().replace("", "本線")
+    df["買い目"] = df["買い目"].astype(str).str.strip()
+    df["AI的中確率(%)"] = df["AI的中確率(%)"].apply(lambda x: _to_float2(x, 0.0))
+    df["直前オッズ"] = df["直前オッズ"].apply(lambda x: _to_float2(x, 0.0))
+    df["期待値(EV)"] = df["期待値(EV)"].apply(lambda x: _to_float2(x, 0.0))
+    df["投資額"] = df["投資額"].apply(lambda x: _to_int(x, 0))
+    df["払戻金"] = df["払戻金"].apply(lambda x: _to_int(x, 0))
+    df["確定済"] = df["確定済"].astype(str).str.strip().str.upper().isin(["TRUE", "1", "YES"])
+    df["的中"] = df["的中"].astype(str).str.strip().str.upper().isin(["TRUE", "1", "YES"])
     return df
 
 def _write_all_df(ws, df: pd.DataFrame):
@@ -96,6 +131,10 @@ def _write_all_df(ws, df: pd.DataFrame):
     out = df[COLUMNS].copy()
     out["hd"] = out["hd"].astype(str)
     out["jcd"] = out["jcd"].astype(str).str.zfill(2)
+    out["区分"] = out["区分"].astype(str).replace("", "本線")
+    out["AI的中確率(%)"] = out["AI的中確率(%)"].apply(lambda x: _to_float2(x, 0.0))
+    out["直前オッズ"] = out["直前オッズ"].apply(lambda x: _to_float2(x, 0.0))
+    out["期待値(EV)"] = out["期待値(EV)"].apply(lambda x: _to_float2(x, 0.0))
     out["確定済"] = out["確定済"].apply(lambda x: "TRUE" if bool(x) else "FALSE")
     out["的中"] = out["的中"].apply(lambda x: "TRUE" if bool(x) else "FALSE")
     values = [COLUMNS] + out.fillna("").values.tolist()
@@ -143,7 +182,7 @@ def get_race_result(hd: str, jcd: str, rno: int) -> dict:
                     m_pay = re.search(r"([\d,]+)\s*円", row_text)
 
                 if combo and m_pay:
-                    payout = int(m_pay.group(1).replace(",", ""))
+                    payout = _to_int(m_pay.group(1), 0)
                     return {"finished": True, "combo": combo, "payout": payout}
         return {"finished": False}
     except Exception:
@@ -184,17 +223,19 @@ def save_predictions(
     now_str = datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S")
     new_rows = []
     for _, row in picks_df.iterrows():
+        category = str(row["区分"]).strip() if "区分" in row and str(row["区分"]).strip() else "本線"
         new_rows.append([
             now_str,
             str(hd),
             jcd_pad,
             venue_name,
             int(rno),
-            str(row["買い目"]),
-            float(row["AI的中確率(%)"]),
-            float(row["直前オッズ"]),
-            float(row["期待値(EV)"]),
-            int(bet_unit),
+            category,
+            str(row["買い目"]).strip(),
+            _to_float2(row["AI的中確率(%)"], 0.0),
+            _to_float2(row["直前オッズ"], 0.0),
+            _to_float2(row["期待値(EV)"], 0.0),
+            _to_int(bet_unit, 100),
             "FALSE",
             "",
             "FALSE",
@@ -224,7 +265,7 @@ def settle_results() -> int:
             continue
 
         win_combo = res["combo"]
-        payout_per_100 = int(res["payout"])
+        payout_per_100 = _to_int(res["payout"], 0)
 
         mask = (df["hd"] == hd) & (df["jcd"] == jcd) & (df["rno"] == rno)
         df.loc[mask, "確定済"] = True
@@ -232,7 +273,7 @@ def settle_results() -> int:
 
         hit_mask = mask & (df["買い目"] == win_combo)
         df.loc[hit_mask, "的中"] = True
-        df.loc[hit_mask, "払戻金"] = (df.loc[hit_mask, "投資額"] / 100 * payout_per_100).astype(int)
+        df.loc[hit_mask, "払戻金"] = (df.loc[hit_mask, "投資額"] // 100 * payout_per_100).astype(int)
         updated_races += 1
 
     if updated_races > 0:
@@ -240,17 +281,11 @@ def settle_results() -> int:
 
     return updated_races
 
-def get_venue_stats() -> tuple[pd.DataFrame, pd.DataFrame]:
-    ws = _get_worksheet()
-    df = _read_all_df(ws)
-    if df.empty:
-        return pd.DataFrame(), pd.DataFrame()
+def _aggregate_by_venue(settled_df: pd.DataFrame) -> pd.DataFrame:
+    if settled_df.empty:
+        return pd.DataFrame()
 
-    settled = df[df["確定済"]].copy()
-    if settled.empty:
-        return pd.DataFrame(), df
-
-    race_grp = settled.groupby(["hd", "jcd", "競艇場", "rno"], as_index=False).agg(
+    race_grp = settled_df.groupby(["hd", "jcd", "競艇場", "rno"], as_index=False).agg(
         点数=("買い目", "count"),
         投資額=("投資額", "sum"),
         払戻額=("払戻金", "sum"),
@@ -265,12 +300,72 @@ def get_venue_stats() -> tuple[pd.DataFrame, pd.DataFrame]:
         総払戻額=("払戻額", "sum")
     )
 
-    venue_grp["レース的中率(%)"] = (venue_grp["的中レース数"] / venue_grp["予想レース数"] * 100).round(2)
-    venue_grp["回収率(%)"] = (venue_grp["総払戻額"] / venue_grp["総投資額"] * 100).round(2)
+    venue_grp["レース的中率(%)"] = (venue_grp["的中レース数"] / venue_grp["予想レース数"] * 100).apply(_to_float2)
+    venue_grp["回収率(%)"] = (venue_grp["総払戻額"] / venue_grp["総投資額"] * 100).apply(_to_float2)
     venue_grp["収支(円)"] = venue_grp["総払戻額"] - venue_grp["総投資額"]
-    venue_grp = venue_grp.sort_values("回収率(%)", ascending=False).reset_index(drop=True)
+    return venue_grp.sort_values("回収率(%)", ascending=False).reset_index(drop=True)
 
-    return venue_grp, df
+def get_daily_venue_stats(target_hd: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """指定日（当日）のみの場別成績とログを返す"""
+    ws = _get_worksheet()
+    df = _read_all_df(ws)
+    if df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    day_df = df[df["hd"] == str(target_hd)].copy()
+    if day_df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    settled = day_df[day_df["確定済"]].copy()
+    venue_grp = _aggregate_by_venue(settled)
+    return venue_grp, day_df
+
+def get_monthly_venue_stats(days: int = 30) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """過去N日（デフォルト30日）の場別トータル成績と日別詳細推移を返す"""
+    ws = _get_worksheet()
+    df = _read_all_df(ws)
+    if df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    cutoff_hd = (datetime.now(JST) - timedelta(days=days)).strftime("%Y%m%d")
+    sub = df[(df["hd"] >= cutoff_hd) & (df["確定済"])].copy()
+    if sub.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    venue_grp = _aggregate_by_venue(sub)
+
+    race_grp = sub.groupby(["hd", "jcd", "競艇場", "rno"], as_index=False).agg(
+        点数=("買い目", "count"),
+        投資額=("投資額", "sum"),
+        払戻額=("払戻金", "sum"),
+        的中=("的中", "any")
+    )
+
+    daily_grp = race_grp.groupby(["hd", "jcd", "競艇場"], as_index=False).agg(
+        予想レース数=("rno", "count"),
+        購入総点数=("点数", "sum"),
+        的中レース数=("的中", "sum"),
+        総投資額=("投資額", "sum"),
+        総払戻額=("払戻額", "sum")
+    )
+    daily_grp["レース的中率(%)"] = (daily_grp["的中レース数"] / daily_grp["予想レース数"] * 100).apply(_to_float2)
+    daily_grp["回収率(%)"] = (daily_grp["総払戻額"] / daily_grp["総投資額"] * 100).apply(_to_float2)
+    daily_grp["収支(円)"] = daily_grp["総払戻額"] - daily_grp["総投資額"]
+    daily_grp = daily_grp.sort_values(["hd", "jcd"], ascending=[False, True]).reset_index(drop=True)
+
+    return venue_grp, daily_grp
+
+def get_venue_stats() -> tuple[pd.DataFrame, pd.DataFrame]:
+    ws = _get_worksheet()
+    df = _read_all_df(ws)
+    if df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    settled = df[df["確定済"]].copy()
+    if settled.empty:
+        return pd.DataFrame(), df
+
+    return _aggregate_by_venue(settled), df
 
 def fetch_all_venues_daily_results(hd: str) -> pd.DataFrame:
     ws = _get_worksheet()
@@ -308,7 +403,7 @@ def fetch_all_venues_daily_results(hd: str) -> pd.DataFrame:
         for rno in range(1, 13):
             res = results_map.get((jcd_pad, rno), {"finished": False})
             win_combo = res.get("combo", "未確定") if res.get("finished") else "未確定"
-            payout = f"{res.get('payout', 0):,}円" if res.get("finished") else "-"
+            payout = f"{_to_int(res.get('payout', 0), 0):,}円" if res.get("finished") else "-"
 
             ai_picks_str = "－"
             ai_status = "記録なし"
