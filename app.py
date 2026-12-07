@@ -39,12 +39,9 @@ st.set_page_config(page_title="競艇3連単期待値AI（公式フォーメー�
 OFFICIAL_CONFIG = {
     "main_pts_min": 4,
     "main_pts_max": 8,
-    "main_max_odds": 60.00,
     "ana_pts_min": 4,
     "ana_pts_max": 8,
-    "ana_min_odds": 18.00,
-    "ana_max_odds": 180.00,
-    "ana_min_ev": 1.15,
+    "ana_min_ev": 1.10,
     "bet_unit": 100
 }
 
@@ -242,14 +239,20 @@ def build_best_formation(
     min_pts: int,
     max_pts: int,
     exclude_combos: set = None,
+    exclude_1st_boats: set = None,
     mode: str = "main",
-    min_odds: float = 1.00,
-    max_odds: float = 60.00,
     main_sum_prob: float = 0.00,
-    ana_min_ev: float = 1.15
+    ana_min_ev: float = 1.10
 ) -> dict:
+    """
+    オッズ制限は設けず、展開シナリオベースで選出する：
+    - main: AI的中確率（合成的中率）が最も高い王道展開フォーメーション
+    - ana : 本線とは異なる展開（別1着軸または別決着パターン）で期待値が高いフォーメーション
+    """
     if exclude_combos is None:
         exclude_combos = set()
+    if exclude_1st_boats is None:
+        exclude_1st_boats = set()
 
     valid_df = ev_df[ev_df["直前オッズ"] > 0].copy()
     if valid_df.empty:
@@ -269,28 +272,27 @@ def build_best_formation(
         .max()
         .sort_values(ascending=False)
     )
-    cand_1 = boat_1st_score.index.tolist()[:3]
+    all_1st_boats = boat_1st_score.index.tolist()
 
-    scored_df = valid_df[
-        (~valid_df["買い目"].isin(exclude_combos)) &
-        (valid_df["直前オッズ"] >= min_odds) &
-        (valid_df["直前オッズ"] <= max_odds)
-    ].copy()
+    if mode == "main":
+        cand_1 = all_1st_boats[:2]
+        scored_df = valid_df[~valid_df["買い目"].isin(exclude_combos)].copy()
+        scored_df["score"] = scored_df["AI的中確率(%)"] * (scored_df["期待値(EV)"] ** 0.25)
+    else:
+        # 狙い目は「別展開（本線と別の1着軸）」を優先し、候補が少なければ全艇から未選択買い目を探索
+        alt_1st = [b for b in all_1st_boats if b not in exclude_1st_boats][:3]
+        cand_1 = alt_1st if alt_1st else all_1st_boats[:3]
+        scored_df = valid_df[~valid_df["買い目"].isin(exclude_combos)].copy()
+        if alt_1st:
+            alt_df = scored_df[scored_df["買い目"].str.split("-").str[0].astype(int).isin(alt_1st)]
+            if len(alt_df) >= min_pts:
+                scored_df = alt_df.copy()
+        scored_df["score"] = (scored_df["AI的中確率(%)"] ** 0.5) * (scored_df["期待値(EV)"] ** 1.2)
 
     if scored_df.empty:
         return None
 
-    if mode == "main":
-        scored_df["score"] = (scored_df["AI的中確率(%)"] ** 0.65) * scored_df["期待値(EV)"]
-    else:
-        viable_ana = scored_df[scored_df["期待値(EV)"] >= 1.05]
-        if main_sum_prob >= 45.0 and len(viable_ana) < min_pts:
-            return None
-        scored_df["score"] = (scored_df["AI的中確率(%)"] ** 0.35) * (scored_df["期待値(EV)"] ** 1.3)
-
-    top_rows = scored_df.sort_values("score", ascending=False).head(24)
-    if not cand_1:
-        cand_1 = sorted(list({int(x.split("-")[0]) for x in top_rows["買い目"]}))[:3]
+    top_rows = scored_df.sort_values("score", ascending=False).head(30)
     cand_2 = sorted(list({int(x.split("-")[1]) for x in top_rows["買い目"]}))[:4]
     cand_3 = sorted(list({int(x.split("-")[2]) for x in top_rows["買い目"]}))[:5]
 
@@ -309,19 +311,18 @@ def build_best_formation(
                             if any(c in exclude_combos or c not in lookup for c in combos):
                                 continue
 
-                            odds_list = [lookup[c]["odds"] for c in combos]
-                            if any(o < min_odds or o > max_odds for o in odds_list):
-                                continue
-
                             probs = [lookup[c]["prob"] for c in combos]
                             evs = [lookup[c]["ev"] for c in combos]
+                            odds_list = [lookup[c]["odds"] for c in combos]
 
                             sum_prob = sum(probs)
                             avg_ev = sum(evs) / len(evs)
                             if mode == "main":
-                                obj = (sum_prob ** 0.7) * avg_ev
+                                # 本線は「最も起こり得る確率（合成的中率）」を最重視
+                                obj = sum_prob * (avg_ev ** 0.2)
                             else:
-                                obj = (sum_prob ** 0.4) * (avg_ev ** 1.4)
+                                # 狙い目は「別展開としての現実味（合成的中率）」と「妙味（EV）」の両立
+                                obj = (sum_prob ** 0.6) * (avg_ev ** 1.2)
 
                             if obj > best_total_score:
                                 best_total_score = obj
@@ -340,36 +341,32 @@ def build_best_formation(
     if best_candidate is None:
         if mode == "ana":
             return None
-        g1 = [int(cand_1[0])]
-        g2 = [b for b in cand_2 if b != g1[0]][:2] or [b for b in range(1, 7) if b != g1[0]][:2]
-        g3 = [b for b in cand_3 if b != g1[0]][:3] or [b for b in range(1, 7) if b != g1[0]][:3]
-        combos = expand_formation(g1, g2, g3)
-        if len(combos) > max_pts:
-            combos = combos[:max_pts]
-        if len(combos) < min_pts:
-            extra = [
-                str(c) for c in scored_df["買い目"].tolist()
-                if str(c) not in combos and str(c) not in exclude_combos
-            ]
-            combos = (combos + extra)[:min_pts]
+        ranked_combos = [
+            str(c) for c in scored_df.sort_values("score", ascending=False)["買い目"].tolist()
+            if str(c) not in exclude_combos and str(c) in lookup
+        ]
+        target_cnt = min(max_pts, max(min_pts, len(ranked_combos)))
+        combos = ranked_combos[:target_cnt]
+        if not combos:
+            return None
 
-        probs = [lookup[c]["prob"] for c in combos if c in lookup]
-        evs = [lookup[c]["ev"] for c in combos if c in lookup]
-        odds_list = [lookup[c]["odds"] for c in combos if c in lookup]
+        probs = [lookup[c]["prob"] for c in combos]
+        evs = [lookup[c]["ev"] for c in combos]
+        odds_list = [lookup[c]["odds"] for c in combos]
         best_candidate = {
             "g1": sorted(list({int(c.split("-")[0]) for c in combos})),
             "g2": sorted(list({int(c.split("-")[1]) for c in combos})),
             "g3": sorted(list({int(c.split("-")[2]) for c in combos})),
             "combos": combos,
             "count": len(combos),
-            "sum_prob": _round2(sum(probs) * 100) if probs else 0.00,
-            "avg_ev": _round2(sum(evs) / len(evs)) if evs else 0.00,
-            "min_odds": _round2(min(odds_list)) if odds_list else 0.00,
-            "max_odds": _round2(max(odds_list)) if odds_list else 0.00,
+            "sum_prob": _round2(sum(probs) * 100),
+            "avg_ev": _round2(sum(evs) / len(evs)),
+            "min_odds": _round2(min(odds_list)),
+            "max_odds": _round2(max(odds_list)),
         }
 
     if mode == "ana" and best_candidate is not None:
-        if best_candidate["avg_ev"] < ana_min_ev or (main_sum_prob >= 48.0 and best_candidate["avg_ev"] < 1.35):
+        if best_candidate["avg_ev"] < ana_min_ev or (main_sum_prob >= 55.0 and best_candidate["avg_ev"] < 1.30):
             return None
 
     return best_candidate
@@ -380,18 +377,15 @@ def generate_official_formations(ev_df: pd.DataFrame) -> tuple[dict, dict]:
         ev_df,
         min_pts=cfg["main_pts_min"],
         max_pts=cfg["main_pts_max"],
-        mode="main",
-        min_odds=1.00,
-        max_odds=cfg["main_max_odds"]
+        mode="main"
     )
     ana_form = build_best_formation(
         ev_df,
         min_pts=cfg["ana_pts_min"],
         max_pts=cfg["ana_pts_max"],
         exclude_combos=set(main_form["combos"]) if main_form else set(),
+        exclude_1st_boats=set(main_form["g1"]) if main_form and len(main_form["g1"]) == 1 else set(),
         mode="ana",
-        min_odds=cfg["ana_min_odds"],
-        max_odds=cfg["ana_max_odds"],
         main_sum_prob=main_form["sum_prob"] if main_form else 0.00,
         ana_min_ev=cfg["ana_min_ev"]
     )
@@ -623,13 +617,13 @@ with st.sidebar:
     st.markdown("<div style='text-align:center; font-weight:bold; color:#0284c7; margin-bottom:12px;'>AIレーサーナビ：ボットちゃん</div>", unsafe_allow_html=True)
     st.header("公式AI基準ルール（固定）")
     st.markdown(f"""
-- **本線フォーメーション:** {OFFICIAL_CONFIG['main_pts_min']}〜{OFFICIAL_CONFIG['main_pts_max']}点（〜{OFFICIAL_CONFIG['main_max_odds']:.2f}倍）
-- **狙い目フォーメーション:** {OFFICIAL_CONFIG['ana_pts_min']}〜{OFFICIAL_CONFIG['ana_pts_max']}点（{OFFICIAL_CONFIG['ana_min_odds']:.2f}〜{OFFICIAL_CONFIG['ana_max_odds']:.2f}倍）
+- **本線フォーメーション:** {OFFICIAL_CONFIG['main_pts_min']}〜{OFFICIAL_CONFIG['main_pts_max']}点（AI確率最重視・王道展開）
+- **狙い目フォーメーション:** {OFFICIAL_CONFIG['ana_pts_min']}〜{OFFICIAL_CONFIG['ana_pts_max']}点（別展開・妙味重視）
 - **狙い目採用基準:** 平均EV {OFFICIAL_CONFIG['ana_min_ev']:.2f}以上
 - **1点あたり投資額:** {OFFICIAL_CONFIG['bet_unit']}円
 - **記録タイミング:** 締切2〜7分前に自動ロック
     """)
-    st.caption("※誰がいつ閲覧しても買い目と回収率がブレないよう、公式基準ルールは完全固定されています。")
+    st.caption("※オッズ帯による足切りをなくし、王道展開（本線）と別展開（狙い目）の2軸で一貫判定します。")
 
     st.markdown("---")
     st.caption("【艇番カラー凡例】")
@@ -703,7 +697,7 @@ with tab1:
                                 if ana_form:
                                     total_pts = main_form["count"] + ana_form["count"]
                                     render_mascot(
-                                        f"リアルタイム試算！本線 <b>{main_form['count']}点</b> ＋ 狙い目 <b>{ana_form['count']}点</b>（合計 {total_pts}点）の二段構えだよ！"
+                                        f"リアルタイム試算！王道展開の本線 <b>{main_form['count']}点</b> ＋ 別展開の狙い目 <b>{ana_form['count']}点</b>（合計 {total_pts}点）だよ！"
                                     )
                                     col_m, col_a = st.columns(2)
                                     with col_m:
@@ -712,7 +706,7 @@ with tab1:
                                         render_formation_panel("狙い目フォーメーション（プレビュー）", ana_form, ev_df, is_main=False)
                                 else:
                                     render_mascot(
-                                        f"ガチガチの鉄板レース判定！狙い目の期待値が薄いから無理せず<b>【本線 {main_form['count']}点のみ】</b>で勝負するよ！"
+                                        f"本線決着が濃厚！別展開に期待値基準を満たす買い目がないから<b>【本線 {main_form['count']}点のみ】</b>で勝負するよ！"
                                     )
                                     col_m, col_a = st.columns(2)
                                     with col_m:
@@ -721,15 +715,12 @@ with tab1:
                                         st.markdown(
                                             '<div class="form-box form-skip">'
                                             '<div style="font-size:18px; font-weight:900; margin-bottom:8px;">狙い目フォーメーション 【見送り】</div>'
-                                            '<div style="font-size:14px;">本線決着の確率が高く、狙い目ゾーンに期待値基準を満たす買い目がないため、無駄打ち防止のため狙い目は出しません。</div>'
+                                            '<div style="font-size:14px;">別展開の買い目に期待値基準を満たす組み合わせがないため、無駄打ち防止のため狙い目は出しません。</div>'
                                             '</div>',
                                             unsafe_allow_html=True
                                         )
                             else:
-                                positive_odds = [v for v in odds.values() if v > 0]
-                                st.warning(
-                                    f"オッズ取得件数: {len(odds)}件（有効: {len(positive_odds)}件 / 最小: {min(positive_odds) if positive_odds else 0:.2f}倍 / 最大: {max(positive_odds) if positive_odds else 0:.2f}倍）のため条件内のフォーメーションを生成できませんでした。"
-                                )
+                                st.info("有効なオッズデータが取得できなかったため、フォーメーションを算出できませんでした。")
 
                             with st.expander("全120通りのAI確率・期待値一覧を見る"):
                                 st.dataframe(
@@ -798,7 +789,7 @@ with tab2:
                                     df_a = render_formation_panel("狙い目フォーメーション", ana_form, ev_df, is_main=False)
                                     combined_df = pd.concat([df_m, df_a], ignore_index=True).drop_duplicates(subset=["買い目"], keep="first").reset_index(drop=True)
                                 else:
-                                    st.info("鉄板レース判定のため狙い目は見送り（本線のみ）")
+                                    st.info("本線濃厚のため狙い目は見送り（本線のみ）")
                                     combined_df = df_m.drop_duplicates(subset=["買い目"], keep="first").reset_index(drop=True)
                             save_predictions(
                                 row_item["hd"],
