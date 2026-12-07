@@ -220,6 +220,18 @@ def _clean_venue_name_no_num(raw_venue: str) -> str:
     s = re.sub(r"^\s*\d+\s*[:：\-]?\s*", "", s)
     return s.strip()
 
+def _get_payout_color(payout_val: int) -> str:
+    """払戻額帯ごとの数字色:
+    1000円未満: 青 / 1000〜4999円: 黒 / 5000〜9999円: 赤 / 10000円以上: 黄
+    """
+    if payout_val < 1000:
+        return "#1D4ED8"   # 青（1000円未満）
+    if payout_val < 5000:
+        return "#111111"   # 黒（1000円以上5000円未満）
+    if payout_val < 10000:
+        return "#DC2626"   # 赤（5000円以上10000円未満）
+    return "#CA8A04"       # 黄（10000円以上・万舟）
+
 def render_today_hit_races(day_logs: pd.DataFrame):
     """本日の的中レースを1レース1行で表示する（投資額は同一レースの全買い目合計）"""
     st.subheader("本日の的中レース")
@@ -295,7 +307,8 @@ def render_today_hit_races(day_logs: pd.DataFrame):
         race_key = r["_race_key"]
         race_invest_val = int(race_stake_map.get(race_key, 0))
         payout_val = int(r["_payout"])
-        plus_mark = ' <span title="収支プラス">🎯</span>' if (payout_val - race_invest_val) > 0 else ""
+        plus_bag = '<span title="収支プラス" style="margin-right:4px;">💰</span>' if (payout_val - race_invest_val) > 0 else ""
+        payout_color = _get_payout_color(payout_val)
         combo_badges = render_combo_badges_html(r["_hit_combos"])
 
         rows_html.append(
@@ -304,7 +317,7 @@ def render_today_hit_races(day_logs: pd.DataFrame):
             f"<td>{r['_race_label']}</td>"
             f"<td>{combo_badges}</td>"
             f"<td style='text-align:right;'>{race_invest_val:,}円</td>"
-            f"<td style='text-align:right; font-weight:700;'>{payout_val:,}円{plus_mark}</td>"
+            f"<td style='text-align:right; font-weight:700; color:{payout_color};'>{plus_bag}{payout_val:,}円</td>"
             f"</tr>"
         )
 
