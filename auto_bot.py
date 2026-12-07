@@ -1,4 +1,5 @@
-import re
+﻿import re
+import traceback
 import time
 import pickle
 from itertools import combinations
@@ -117,8 +118,8 @@ def build_best_formation(
 
     for r1 in range(1, min(3, len(cand_1) + 1)):
         for g1 in combinations(cand_1, r1):
-            for r2 in range(1, min(4, len(cand_2) + 1)):
-                for g2 in combinations(cand_2, r2):
+            for cnt2 in range(1, min(4, len(cand_2) + 1)):
+                for g2 in combinations(cand_2, cnt2):
                     for r3 in range(2, min(6, len(cand_3) + 1)):
                         for g3 in combinations(cand_3, r3):
                             combos = expand_formation(list(g1), list(g2), list(g3))
@@ -374,6 +375,7 @@ def run_auto_bot(window_min_before: int = 15, window_min_after: int = 10, force_
 
             except Exception as e:
                 print(f"     ⚠️ {venue_name} {rno}R 処理エラー: {e}")
+                traceback.print_exc()
 
             if force_test and recorded_races >= 1:
                 break
@@ -384,3 +386,5 @@ def run_auto_bot(window_min_before: int = 15, window_min_after: int = 10, force_
 
 if __name__ == "__main__":
     run_auto_bot()
+
+

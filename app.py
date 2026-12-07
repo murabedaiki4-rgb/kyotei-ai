@@ -1,4 +1,5 @@
 import os
+import re
 import pickle
 import time
 import traceback
@@ -136,6 +137,33 @@ st.markdown("""
 .nowrap-meta {
     white-space: nowrap;
 }
+.hit-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 14px;
+    margin: 6px 0 18px 0;
+    background: #ffffff;
+    border-radius: 10px;
+    overflow: hidden;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.05);
+}
+.hit-table th {
+    background: #f1f5f9;
+    color: #334155;
+    font-weight: 700;
+    padding: 9px 12px;
+    border-bottom: 2px solid #cbd5e1;
+    text-align: left;
+    white-space: nowrap;
+}
+.hit-table td {
+    padding: 9px 12px;
+    border-bottom: 1px solid #e2e8f0;
+    vertical-align: middle;
+}
+.hit-table tr:last-child td {
+    border-bottom: none;
+}
 </style>
 """, unsafe_allow_html=True)
 
@@ -168,7 +196,7 @@ def render_mascot(message: str):
         f'<div class="mascot-box">'
         f'<div>{get_mascot_svg(72)}</div>'
         f'<div class="mascot-speech">'
-        f'<div style="font-size:12px; color:#0284c7; margin-bottom:2px;">AIレーサーナビ「ボットちゃん」</div>'
+        f'<div style="font-size:12px; color:#0284c7; margin-bottom:2px;">AIちゃん</div>'
         f'{message}'
         f'</div></div>'
     )
@@ -178,6 +206,125 @@ def boat_badge_html(boat_no: int, small: bool = False) -> str:
     c = BOAT_COLORS.get(int(boat_no), {"bg": "#eee", "fg": "#000", "border": "#ccc"})
     cls = "boat-badge-sm" if small else "boat-badge"
     return f'<span class="{cls}" style="background:{c["bg"]}; color:{c["fg"]}; border:1.5px solid {c["border"]};">{boat_no}</span>'
+
+def render_combo_badges_html(combo_str: str) -> str:
+    """'3-1-5' などの買い目を艇番カラー凡例バッジに変換する"""
+    digits = re.findall(r"[1-6]", str(combo_str))
+    if not digits:
+        return str(combo_str)
+    parts = [boat_badge_html(int(d), small=True) for d in digits]
+    return f'<span style="display:inline-flex; align-items:center; gap:2px; vertical-align:middle;">{"-".join(parts)}</span>'
+
+def _clean_venue_name_no_num(raw_venue: str) -> str:
+    s = str(raw_venue or "").strip()
+    s = re.sub(r"^\s*\d+\s*[:：\-]?\s*", "", s)
+    return s.strip()
+
+def render_today_hit_races(day_logs: pd.DataFrame):
+    """本日の的中レースを1レース1行で表示する"""
+    st.subheader("本日の的中レース")
+
+    if day_logs is None or day_logs.empty:
+        st.caption("本日の的中レースはまだありません。")
+        return
+
+    df = day_logs.copy()
+
+    # 確定済みの行があれば絞り込み
+    if "確定済" in df.columns:
+        settled_mask = df["確定済"].astype(str).str.lower().isin(["true", "1", "yes"])
+        if settled_mask.any():
+            df = df[settled_mask].copy()
+
+    if df.empty:
+        st.caption("本日の的中レースはまだありません。")
+        return
+
+    # 投資額・払戻金の列名解決
+    stake_col = next((c for c in ["投資額", "賭け金", "金額"] if c in df.columns), None)
+    payout_col = next((c for c in ["払戻金", "払戻", "払戻額"] if c in df.columns), None)
+    rno_col = next((c for c in ["rno", "R", "レース"] if c in df.columns), None)
+    combo_col = next((c for c in ["買い目", "組合せ"] if c in df.columns), None)
+
+    if stake_col is None or payout_col is None or rno_col is None or combo_col is None:
+        st.caption("本日の的中レースはまだありません。")
+        return
+
+    df["_stake"] = pd.to_numeric(df[stake_col], errors="coerce").fillna(0).astype(int)
+    df["_payout"] = pd.to_numeric(df[payout_col], errors="coerce").fillna(0).astype(int)
+
+    # 的中行の判定（払戻金 > 0 または 的中フラグ）
+    is_hit = df["_payout"] > 0
+    if "的中" in df.columns:
+        hit_flag = df["的中"].astype(str).str.lower().isin(["true", "1", "yes", "的中", "hit"])
+        is_hit = is_hit | hit_flag
+
+    hit_df = df[is_hit].copy()
+    if hit_df.empty:
+        st.caption("本日の的中レースはまだありません。")
+        return
+
+    # 場名（数字なし）とレース数（例: 8R）を生成
+    def _resolve_venue(row):
+        if "jcd" in row and pd.notna(row["jcd"]):
+            jcd_pad = str(row["jcd"]).zfill(2)
+            if jcd_pad in JCD_MAP:
+                return JCD_MAP[jcd_pad]
+        for cand in ["競艇場", "場名", "会場"]:
+            if cand in row and pd.notna(row[cand]):
+                cleaned = _clean_venue_name_no_num(row[cand])
+                if cleaned:
+                    return cleaned
+        return str(row.get("jcd", ""))
+
+    hit_df["_venue"] = hit_df.apply(_resolve_venue, axis=1)
+    hit_df["_rno_num"] = pd.to_numeric(
+        hit_df[rno_col].astype(str).str.extract(r"(\d+)", expand=False),
+        errors="coerce"
+    ).fillna(0).astype(int)
+    hit_df["_race_label"] = hit_df["_rno_num"].apply(lambda n: f"{n}R" if n > 0 else "-")
+    hit_df["_combo"] = hit_df[combo_col].astype(str).str.strip()
+
+    # 1レース1行に集約
+    grouped = (
+        hit_df.groupby(["_venue", "_rno_num", "_race_label"], sort=False, as_index=False)
+        .agg(
+            _hit_combos=("_combo", lambda s: " / ".join(dict.fromkeys([x for x in s if x]))),
+            _invest=("_stake", "sum"),
+            _payout=("_payout", "sum"),
+        )
+    )
+
+    rows_html = []
+    for _, r in grouped.iterrows():
+        invest_val = int(r["_invest"])
+        payout_val = int(r["_payout"])
+        plus_mark = ' <span title="収支プラス">🎯</span>' if (payout_val - invest_val) > 0 else ""
+        combo_badges = render_combo_badges_html(r["_hit_combos"])
+
+        rows_html.append(
+            f"<tr>"
+            f"<td style='font-weight:700;'>{r['_venue']}</td>"
+            f"<td>{r['_race_label']}</td>"
+            f"<td>{combo_badges}</td>"
+            f"<td style='text-align:right;'>{invest_val:,}円</td>"
+            f"<td style='text-align:right; font-weight:700;'>{payout_val:,}円{plus_mark}</td>"
+            f"</tr>"
+        )
+
+    table_html = (
+        "<table class='hit-table'>"
+        "<thead><tr>"
+        "<th>場所</th>"
+        "<th>レース数</th>"
+        "<th>的中買い目</th>"
+        "<th style='text-align:right;'>投資額</th>"
+        "<th style='text-align:right;'>払戻額</th>"
+        "</tr></thead>"
+        f"<tbody>{''.join(rows_html)}</tbody>"
+        "</table>"
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
 
 def expand_formation(g1: list, g2: list, g3: list) -> list:
     combos = []
@@ -290,8 +437,8 @@ def build_best_formation(
 
     for r1 in range(1, min(3, len(cand_1) + 1)):
         for g1 in combinations(cand_1, r1):
-            for r2 in range(1, min(4, len(cand_2) + 1)):
-                for g2 in combinations(cand_2, r2):
+            for cnt2 in range(1, min(4, len(cand_2) + 1)):
+                for g2 in combinations(cand_2, cnt2):
                     for r3 in range(2, min(6, len(cand_3) + 1)):
                         for g3 in combinations(cand_3, r3):
                             combos = expand_formation(list(g1), list(g2), list(g3))
@@ -590,7 +737,7 @@ if model_bundle is None:
 
 with st.sidebar:
     st.markdown(f"<div style='text-align:center;'>{get_mascot_svg(90)}</div>", unsafe_allow_html=True)
-    st.markdown("<div style='text-align:center; font-weight:bold; color:#0284c7; margin-bottom:12px;'>AIレーサーナビ：ボットちゃん</div>", unsafe_allow_html=True)
+    st.markdown("<div style='text-align:center; font-weight:bold; color:#0284c7; margin-bottom:12px;'>AIちゃん</div>", unsafe_allow_html=True)
     st.header("公式AI基準ルール（固定）")
     st.markdown(f"""
 - **本線フォーメーション:** {OFFICIAL_CONFIG['main_pts_min']}〜{OFFICIAL_CONFIG['main_pts_max']}点（AI確率最重視・王道展開）
@@ -736,7 +883,7 @@ with tab2:
 
         st.dataframe(pd.DataFrame(venue_rows), width="stretch", hide_index=True)
 
-# --- タブ3：本日のAI回収率・成績照合（現状のまま一切変更しない） ---
+# --- タブ3：本日のAI回収率・成績照合 ---
 with tab3:
     today_hd_str = now_jst().strftime("%Y%m%d")
     render_mascot(f"本日（{today_hd_str}）に確定記録された公式買い目と、最新レース結果・払戻金を自動照合して当日の的中率・回収率を表示するよ！")
@@ -775,6 +922,8 @@ with tab3:
             m3.metric("本日の収支", f"{total_pay - total_bet:+,} 円")
             m4.metric("総投資額", f"{total_bet:,} 円")
             m5.metric("総払戻額", f"{total_pay:,} 円")
+
+            render_today_hit_races(day_logs)
 
             st.subheader("本日の競艇場別 AI成績（回収率順）")
 
