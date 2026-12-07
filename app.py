@@ -715,6 +715,8 @@ with tab1:
                                             '</div>',
                                             unsafe_allow_html=True
                                         )
+                            else:
+                                st.info("有効なオッズデータがないため、フォーメーションを算出できませんでした。")
 
                             with st.expander("全120通りのAI確率・期待値一覧を見る"):
                                 st.dataframe(
