@@ -200,7 +200,7 @@ def expand_formation(g1: list, g2: list, g3: list) -> list:
             for c in g3:
                 if c == a or c == b:
                     continue
-                combo = f"{a}-{b}-{c}"
+                combo = f"{int(a)}-{int(b)}-{int(c)}"
                 if combo not in combos:
                     combos.append(combo)
     return combos
@@ -221,7 +221,7 @@ def _build_combos_df(combos: list, ev_df: pd.DataFrame, category: str) -> pd.Dat
                 "1着AI確率(%)": _round2(r["1着AI確率(%)"]),
             })
         else:
-            c1 = int(combo_str.split("-")[0])
+            c1 = int(float(combo_str.split("-")[0]))
             sub_1st = ev_df[ev_df["買い目"].str.startswith(f"{c1}-")] if not ev_df.empty else pd.DataFrame()
             p1_val = _round2(sub_1st["1着AI確率(%)"].max()) if not sub_1st.empty else 0.00
             rows.append({
@@ -245,56 +245,62 @@ def build_best_formation(
     ana_min_ev: float = 1.10
 ) -> dict:
     """
-    オッズ制限は設けず、展開シナリオベースで選出する：
+    オッズ制限は設けず、全120通りのAI確率・期待値から展開シナリオベースで選出する：
     - main: AI的中確率（合成的中率）が最も高い王道展開フォーメーション
-    - ana : 本線とは異なる展開（別1着軸または別決着パターン）で期待値が高いフォーメーション
+    - ana : 本線とは異なる展開（別1着軸）で期待値が高いフォーメーション
     """
     if exclude_combos is None:
         exclude_combos = set()
     if exclude_1st_boats is None:
         exclude_1st_boats = set()
 
-    valid_df = ev_df[ev_df["直前オッズ"] > 0].copy()
-    if valid_df.empty:
+    if ev_df is None or ev_df.empty:
         return None
 
+    base_df = ev_df.copy()
     lookup = {
         str(r["買い目"]): {
             "prob": _round2(r["AI的中確率(%)"]) / 100.0,
             "odds": _round2(r["直前オッズ"]),
             "ev": _round2(r["期待値(EV)"]),
         }
-        for _, r in valid_df.iterrows()
+        for _, r in base_df.iterrows()
     }
 
     boat_1st_score = (
-        valid_df.groupby(valid_df["買い目"].str.split("-").str[0].astype(int))["1着AI確率(%)"]
+        base_df.groupby(base_df["買い目"].str.split("-").str[0].apply(lambda x: int(float(x))))["1着AI確率(%)"]
         .max()
         .sort_values(ascending=False)
     )
-    all_1st_boats = boat_1st_score.index.tolist()
+    all_1st_boats = [int(x) for x in boat_1st_score.index.tolist()]
+
+    has_positive_odds = (base_df["直前オッズ"] > 0).any()
 
     if mode == "main":
         cand_1 = all_1st_boats[:2]
-        scored_df = valid_df[~valid_df["買い目"].isin(exclude_combos)].copy()
-        scored_df["score"] = scored_df["AI的中確率(%)"] * (scored_df["期待値(EV)"] ** 0.25)
+        scored_df = base_df[~base_df["買い目"].isin(exclude_combos)].copy()
+        if has_positive_odds:
+            scored_df["score"] = scored_df["AI的中確率(%)"] * (scored_df["期待値(EV)"].clip(lower=0.01) ** 0.25)
+        else:
+            scored_df["score"] = scored_df["AI的中確率(%)"]
     else:
-        # 狙い目は「別展開（本線と別の1着軸）」を優先し、候補が少なければ全艇から未選択買い目を探索
+        if not has_positive_odds:
+            return None
         alt_1st = [b for b in all_1st_boats if b not in exclude_1st_boats][:3]
         cand_1 = alt_1st if alt_1st else all_1st_boats[:3]
-        scored_df = valid_df[~valid_df["買い目"].isin(exclude_combos)].copy()
+        scored_df = base_df[~base_df["買い目"].isin(exclude_combos)].copy()
         if alt_1st:
-            alt_df = scored_df[scored_df["買い目"].str.split("-").str[0].astype(int).isin(alt_1st)]
+            alt_df = scored_df[scored_df["買い目"].str.split("-").str[0].apply(lambda x: int(float(x))).isin(alt_1st)]
             if len(alt_df) >= min_pts:
                 scored_df = alt_df.copy()
-        scored_df["score"] = (scored_df["AI的中確率(%)"] ** 0.5) * (scored_df["期待値(EV)"] ** 1.2)
+        scored_df["score"] = (scored_df["AI的中確率(%)"] ** 0.5) * (scored_df["期待値(EV)"].clip(lower=0.0) ** 1.2)
 
     if scored_df.empty:
         return None
 
     top_rows = scored_df.sort_values("score", ascending=False).head(30)
-    cand_2 = sorted(list({int(x.split("-")[1]) for x in top_rows["買い目"]}))[:4]
-    cand_3 = sorted(list({int(x.split("-")[2]) for x in top_rows["買い目"]}))[:5]
+    cand_2 = sorted(list({int(float(x.split("-")[1])) for x in top_rows["買い目"]}))[:4]
+    cand_3 = sorted(list({int(float(x.split("-")[2])) for x in top_rows["買い目"]}))[:5]
 
     best_candidate = None
     best_total_score = -1.0
@@ -313,16 +319,14 @@ def build_best_formation(
 
                             probs = [lookup[c]["prob"] for c in combos]
                             evs = [lookup[c]["ev"] for c in combos]
-                            odds_list = [lookup[c]["odds"] for c in combos]
+                            odds_list = [lookup[c]["odds"] for c in combos if lookup[c]["odds"] > 0]
 
                             sum_prob = sum(probs)
                             avg_ev = sum(evs) / len(evs)
                             if mode == "main":
-                                # 本線は「最も起こり得る確率（合成的中率）」を最重視
-                                obj = sum_prob * (avg_ev ** 0.2)
+                                obj = sum_prob * (max(avg_ev, 0.01) ** 0.2) if has_positive_odds else sum_prob
                             else:
-                                # 狙い目は「別展開としての現実味（合成的中率）」と「妙味（EV）」の両立
-                                obj = (sum_prob ** 0.6) * (avg_ev ** 1.2)
+                                obj = (sum_prob ** 0.6) * (max(avg_ev, 0.0) ** 1.2)
 
                             if obj > best_total_score:
                                 best_total_score = obj
@@ -334,8 +338,8 @@ def build_best_formation(
                                     "count": len(combos),
                                     "sum_prob": _round2(sum_prob * 100),
                                     "avg_ev": _round2(avg_ev),
-                                    "min_odds": _round2(min(odds_list)),
-                                    "max_odds": _round2(max(odds_list)),
+                                    "min_odds": _round2(min(odds_list)) if odds_list else 0.00,
+                                    "max_odds": _round2(max(odds_list)) if odds_list else 0.00,
                                 }
 
     if best_candidate is None:
@@ -352,17 +356,17 @@ def build_best_formation(
 
         probs = [lookup[c]["prob"] for c in combos]
         evs = [lookup[c]["ev"] for c in combos]
-        odds_list = [lookup[c]["odds"] for c in combos]
+        odds_list = [lookup[c]["odds"] for c in combos if lookup[c]["odds"] > 0]
         best_candidate = {
-            "g1": sorted(list({int(c.split("-")[0]) for c in combos})),
-            "g2": sorted(list({int(c.split("-")[1]) for c in combos})),
-            "g3": sorted(list({int(c.split("-")[2]) for c in combos})),
+            "g1": sorted(list({int(float(c.split("-")[0])) for c in combos})),
+            "g2": sorted(list({int(float(c.split("-")[1])) for c in combos})),
+            "g3": sorted(list({int(float(c.split("-")[2])) for c in combos})),
             "combos": combos,
             "count": len(combos),
             "sum_prob": _round2(sum(probs) * 100),
             "avg_ev": _round2(sum(evs) / len(evs)),
-            "min_odds": _round2(min(odds_list)),
-            "max_odds": _round2(max(odds_list)),
+            "min_odds": _round2(min(odds_list)) if odds_list else 0.00,
+            "max_odds": _round2(max(odds_list)) if odds_list else 0.00,
         }
 
     if mode == "ana" and best_candidate is not None:
@@ -422,7 +426,7 @@ def render_formation_panel(title: str, form_data: dict, ev_df: pd.DataFrame, is_
     disp_df = sub_df.sort_values("期待値(EV)", ascending=False)
     pills = []
     for _, row_item in disp_df.iterrows():
-        c1, c2, c3 = map(int, str(row_item["買い目"]).split("-"))
+        c1, c2, c3 = map(lambda x: int(float(x)), str(row_item["買い目"]).split("-"))
         badges = f"{boat_badge_html(c1, True)}{boat_badge_html(c2, True)}{boat_badge_html(c3, True)}"
         pills.append(
             f'<span class="combo-pill">{badges}'
@@ -438,9 +442,9 @@ def _render_single_locked_group(title: str, group_df: pd.DataFrame, rec_time: st
     tag_color = "#1d4ed8" if is_main else "#b45309"
 
     combos = [str(c) for c in group_df["買い目"].tolist()]
-    g1 = sorted(list({int(c.split("-")[0]) for c in combos}))
-    g2 = sorted(list({int(c.split("-")[1]) for c in combos}))
-    g3 = sorted(list({int(c.split("-")[2]) for c in combos}))
+    g1 = sorted(list({int(float(c.split("-")[0])) for c in combos}))
+    g2 = sorted(list({int(float(c.split("-")[1])) for c in combos}))
+    g3 = sorted(list({int(float(c.split("-")[2])) for c in combos}))
     b1_html = "".join([boat_badge_html(b) for b in g1])
     b2_html = "".join([boat_badge_html(b) for b in g2])
     b3_html = "".join([boat_badge_html(b) for b in g3])
@@ -472,7 +476,7 @@ def _render_single_locked_group(title: str, group_df: pd.DataFrame, rec_time: st
     disp_df = group_df.sort_values("期待値(EV)", ascending=False)
     pills = []
     for _, row_item in disp_df.iterrows():
-        c1, c2, c3 = map(int, str(row_item["買い目"]).split("-"))
+        c1, c2, c3 = map(lambda x: int(float(x)), str(row_item["買い目"]).split("-"))
         badges = f"{boat_badge_html(c1, True)}{boat_badge_html(c2, True)}{boat_badge_html(c3, True)}"
         pills.append(
             f'<span class="combo-pill">{badges}'
@@ -570,7 +574,7 @@ def predict_trifecta_ev(model_bundle, race_boats: pd.DataFrame, before_info: dic
     p2 = p2_raw / p2_raw.sum()
     p3 = p3_raw / p3_raw.sum()
 
-    boats = feat_df["枠番"].tolist()
+    boats = [int(b) for b in feat_df["枠番"].tolist()]
     prob_1 = dict(zip(boats, p1))
     prob_2 = dict(zip(boats, p2))
     prob_3 = dict(zip(boats, p3))
@@ -687,52 +691,52 @@ with tab1:
                         st.dataframe(style_racelist_df(disp_merged), width="stretch", hide_index=True)
 
                         if not odds:
-                            st.info("3連単オッズが未発売、または締切後のため取得できませんでした（オッズ0件）。")
-                        else:
-                            st.info("※このレースはまだ公式成績ログに確定記録される前のリアルタイム試算（プレビュー）です。締切2〜7分前に自動監視で公式確定されます。")
-                            ev_df = predict_trifecta_ev(model_bundle, race["boats"], before, odds, jcd)
-                            main_form, ana_form = generate_official_formations(ev_df)
+                            st.info("3連単オッズが未発売・締切後のためオッズは0.00倍としてAI確率ベースで試算します。")
 
-                            if main_form:
-                                if ana_form:
-                                    total_pts = main_form["count"] + ana_form["count"]
-                                    render_mascot(
-                                        f"リアルタイム試算！王道展開の本線 <b>{main_form['count']}点</b> ＋ 別展開の狙い目 <b>{ana_form['count']}点</b>（合計 {total_pts}点）だよ！"
-                                    )
-                                    col_m, col_a = st.columns(2)
-                                    with col_m:
-                                        render_formation_panel("本線フォーメーション（プレビュー）", main_form, ev_df, is_main=True)
-                                    with col_a:
-                                        render_formation_panel("狙い目フォーメーション（プレビュー）", ana_form, ev_df, is_main=False)
-                                else:
-                                    render_mascot(
-                                        f"本線決着が濃厚！別展開に期待値基準を満たす買い目がないから<b>【本線 {main_form['count']}点のみ】</b>で勝負するよ！"
-                                    )
-                                    col_m, col_a = st.columns(2)
-                                    with col_m:
-                                        render_formation_panel("本線フォーメーション（プレビュー）", main_form, ev_df, is_main=True)
-                                    with col_a:
-                                        st.markdown(
-                                            '<div class="form-box form-skip">'
-                                            '<div style="font-size:18px; font-weight:900; margin-bottom:8px;">狙い目フォーメーション 【見送り】</div>'
-                                            '<div style="font-size:14px;">別展開の買い目に期待値基準を満たす組み合わせがないため、無駄打ち防止のため狙い目は出しません。</div>'
-                                            '</div>',
-                                            unsafe_allow_html=True
-                                        )
-                            else:
-                                st.info("有効なオッズデータが取得できなかったため、フォーメーションを算出できませんでした。")
+                        st.info("※このレースはまだ公式成績ログに確定記録される前のリアルタイム試算（プレビュー）です。締切2〜7分前に自動監視で公式確定されます。")
+                        ev_df = predict_trifecta_ev(model_bundle, race["boats"], before, odds or {}, jcd)
+                        main_form, ana_form = generate_official_formations(ev_df)
 
-                            with st.expander("全120通りのAI確率・期待値一覧を見る"):
-                                st.dataframe(
-                                    ev_df.style.format({
-                                        "AI的中確率(%)": "{:.2f}",
-                                        "直前オッズ": "{:.2f}",
-                                        "期待値(EV)": "{:.2f}",
-                                        "1着AI確率(%)": "{:.2f}"
-                                    }),
-                                    width="stretch",
-                                    hide_index=True
+                        if main_form:
+                            if ana_form:
+                                total_pts = main_form["count"] + ana_form["count"]
+                                render_mascot(
+                                    f"リアルタイム試算！王道展開の本線 <b>{main_form['count']}点</b> ＋ 別展開の狙い目 <b>{ana_form['count']}点</b>（合計 {total_pts}点）だよ！"
                                 )
+                                col_m, col_a = st.columns(2)
+                                with col_m:
+                                    render_formation_panel("本線フォーメーション（プレビュー）", main_form, ev_df, is_main=True)
+                                with col_a:
+                                    render_formation_panel("狙い目フォーメーション（プレビュー）", ana_form, ev_df, is_main=False)
+                            else:
+                                render_mascot(
+                                    f"本線決着が濃厚！別展開に期待値基準を満たす買い目がないから<b>【本線 {main_form['count']}点のみ】</b>で勝負するよ！"
+                                )
+                                col_m, col_a = st.columns(2)
+                                with col_m:
+                                    render_formation_panel("本線フォーメーション（プレビュー）", main_form, ev_df, is_main=True)
+                                with col_a:
+                                    st.markdown(
+                                        '<div class="form-box form-skip">'
+                                        '<div style="font-size:18px; font-weight:900; margin-bottom:8px;">狙い目フォーメーション 【見送り】</div>'
+                                        '<div style="font-size:14px;">別展開の買い目に期待値基準を満たす組み合わせがないため、無駄打ち防止のため狙い目は出しません。</div>'
+                                        '</div>',
+                                        unsafe_allow_html=True
+                                    )
+                        else:
+                            st.warning("フォーメーションを算出できませんでした。")
+
+                        with st.expander("全120通りのAI確率・期待値一覧を見る"):
+                            st.dataframe(
+                                ev_df.style.format({
+                                    "AI的中確率(%)": "{:.2f}",
+                                    "直前オッズ": "{:.2f}",
+                                    "期待値(EV)": "{:.2f}",
+                                    "1着AI確率(%)": "{:.2f}"
+                                }),
+                                width="stretch",
+                                hide_index=True
+                            )
                 except Exception as e:
                     st.error(f"エラー: {e}")
                     st.code(traceback.format_exc())
