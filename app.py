@@ -614,9 +614,9 @@ tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "5. 場別・過去1ヶ月成績"
 ])
 
-# --- タブ1：レース買い目確認（締切10分前までは「予想を作成中です」、10分前以降は確定表示） ---
+# --- タブ1：レース買い目確認（裏作成ログの呼び出し中心・10分前までは「予想を作成中です」） ---
 with tab1:
-    render_mascot("締切10分前までに作成された公式予想を表示するよ！10分より前は「予想を作成中です」と案内するね。")
+    render_mascot("締切10分前までに裏で作成された公式予想を表示するよ！10分より前は「予想を作成中です」と案内するね。")
 
     col1, col2, col3 = st.columns(3)
     with col1:
@@ -643,7 +643,7 @@ with tab1:
                     st.info("予想を作成中です")
                     st.stop()
 
-            with st.spinner("レース情報・オッズ取得＆フォーメーション算出中..."):
+            with st.spinner("保存済みログがないためレース情報から算出中..."):
                 try:
                     race = get_racelist(hd, jcd, rno)
                     if race["boats"].empty:
@@ -659,24 +659,6 @@ with tab1:
 
                         before = get_beforeinfo(hd, jcd, rno)
                         odds = get_odds3t(hd, jcd, rno)
-
-                        ex_df = pd.DataFrame.from_dict(before["ex_data"], orient="index").reset_index().rename(columns={"index": "枠番"})
-                        merged = pd.merge(race["boats"], ex_df, on="枠番", how="left")
-
-                        disp_merged = merged.copy()
-                        for col, fmt in [("展示タイム", "{:.2f}"), ("展示ST", "{:.2f}")]:
-                            if col in disp_merged.columns:
-                                def _fmt_ex(v, _fmt=fmt):
-                                    if v is None or pd.isna(v):
-                                        return "未発表"
-                                    try:
-                                        return _fmt.format(float(v))
-                                    except Exception:
-                                        return "未発表"
-                                disp_merged[col] = disp_merged[col].apply(_fmt_ex)
-
-                        st.subheader(f"{selected_jcd} {rno}R（締切: {race['deadline']} / 風速: {_round2(before['wind_speed']):.2f}m / 波高: {_round2(before['wave_height']):.2f}cm）")
-                        st.dataframe(style_racelist_df(disp_merged), width="stretch", hide_index=True)
 
                         ev_df = predict_trifecta_ev(model_bundle, race["boats"], before, odds or {}, jcd)
                         main_form, ana_form = generate_official_formations(ev_df)
