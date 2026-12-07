@@ -549,6 +549,16 @@ def load_model():
     with open(MODEL_PKL, "rb") as f:
         return pickle.load(f)
 
+@st.cache_data(ttl=300, show_spinner=False)
+def cached_active_venues(hd_str: str) -> list:
+    sched = get_daily_schedule_fast(hd_str)
+    if not sched:
+        return [f"{k}:{v}" for k, v in JCD_MAP.items()]
+    seen = {}
+    for item in sched:
+        seen[item["jcd"]] = item["場名"]
+    return [f"{k}:{seen[k]}" for k in sorted(seen.keys())]
+
 @st.cache_data(ttl=45, show_spinner=False)
 def cached_all_venues_results(hd_str: str) -> pd.DataFrame:
     return fetch_all_venues_daily_results(hd_str)
@@ -642,8 +652,8 @@ with tab1:
     with col1:
         hd = st.text_input("開催日 (YYYYMMDD)", value=now_jst().strftime("%Y%m%d"))
     with col2:
-        jcd_options = [f"{k}:{v}" for k, v in JCD_MAP.items()]
-        selected_jcd = st.selectbox("競艇場を選択", jcd_options, index=11)
+        jcd_options = cached_active_venues(hd)
+        selected_jcd = st.selectbox("競艇場を選択（開催場のみ）", jcd_options, index=0)
         jcd = selected_jcd.split(":")[0]
     with col3:
         rno = st.slider("レース番号 (R)", 1, 12, 12)
@@ -683,7 +693,7 @@ with tab1:
                         st.dataframe(style_racelist_df(disp_merged), width="stretch", hide_index=True)
 
                         if not odds:
-                            st.info("3連単オッズが未発売、または確定後のためフォーメーションを算出できません。")
+                            st.info("3連単オッズが未発売、または締切後のため取得できませんでした（オッズ0件）。")
                         else:
                             st.info("※このレースはまだ公式成績ログに確定記録される前のリアルタイム試算（プレビュー）です。締切2〜7分前に自動監視で公式確定されます。")
                             ev_df = predict_trifecta_ev(model_bundle, race["boats"], before, odds, jcd)
@@ -716,7 +726,10 @@ with tab1:
                                             unsafe_allow_html=True
                                         )
                             else:
-                                st.info("有効なオッズデータがないため、フォーメーションを算出できませんでした。")
+                                positive_odds = [v for v in odds.values() if v > 0]
+                                st.warning(
+                                    f"オッズ取得件数: {len(odds)}件（有効: {len(positive_odds)}件 / 最小: {min(positive_odds) if positive_odds else 0:.2f}倍 / 最大: {max(positive_odds) if positive_odds else 0:.2f}倍）のため条件内のフォーメーションを生成できませんでした。"
+                                )
 
                             with st.expander("全120通りのAI確率・期待値一覧を見る"):
                                 st.dataframe(
