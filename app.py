@@ -894,14 +894,18 @@ with tab4:
                 st.dataframe(v_sub.style.map(style_hit_cell, subset=["AI的中判定"]), width="stretch", hide_index=True)
 
 # --- タブ5：場別・過去1ヶ月成績（日別詳細付き） ---
+# --- タブ5：場別・過去1ヶ月成績（日別詳細付き・自動更新対応） ---
 with tab5:
-    render_mascot("過去1ヶ月間（30日間）の競艇場別トータル的中率・回収率と、各場の毎日（日別）の的中率推移をチェックできるよ！")
+    render_mascot("過去1ヶ月間（30日間）の競艇場別トータル的中率・回収率と、各場の毎日（日別）の的中率推移を自動更新でチェックできるよ！")
 
-    refresh_t5 = st.button("過去1ヶ月成績を更新する", type="primary")
-    if refresh_t5 or ("t5_data" not in st.session_state):
+    last_t5_sync = st.session_state.get("last_t5_sync", 0.0)
+    refresh_t5 = st.button("今すぐ過去1ヶ月成績を再取得する", type="primary")
+
+    if refresh_t5 or (time.time() - last_t5_sync > 60.0) or ("t5_data" not in st.session_state):
         with st.spinner("過去30日間の確定ログを集計中..."):
             m_venue_df, m_daily_df = get_monthly_venue_stats(days=30)
             st.session_state["t5_data"] = (m_venue_df, m_daily_df)
+            st.session_state["last_t5_sync"] = time.time()
 
     m_venue_df, m_daily_df = st.session_state.get("t5_data", (pd.DataFrame(), pd.DataFrame()))
 
@@ -957,7 +961,6 @@ with tab5:
         if detail_df.empty:
             st.info("該当する日別データがありません。")
         else:
-            # 日付を見やすく YYYY-MM-DD に整形
             detail_df["開催日"] = detail_df["hd"].apply(
                 lambda x: f"{str(x)[:4]}-{str(x)[4:6]}-{str(x)[6:8]}" if len(str(x)) == 8 else str(x)
             )
