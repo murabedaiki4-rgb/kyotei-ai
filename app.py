@@ -438,21 +438,23 @@ def build_best_formation(
         return None
 
     top_rows = scored_df.sort_values("score", ascending=False).head(30)
-    cand_2 = sorted(set({int(float(x.split("-")[1])) for x in top_rows["買い目"]}) | set(cand_1))[:5]
-    cand_3 = sorted(set({int(float(x.split("-")[2])) for x in top_rows["買い目"]}) | set(cand_2))[:6]
+    cand_2_base = {int(float(x.split("-")[1])) for x in top_rows["買い目"]}
+    cand_3_base = {int(float(x.split("-")[2])) for x in top_rows["買い目"]}
 
     best_candidate = None
     best_total_score = -1.0
 
-    # 上位着順の包含ルール（1着候補 ⊆ 2着候補 ⊆ 3着候補）を満たす自然なフォーメーションのみ探索
+    # 1着が複数艇（len(g1) >= 2）のときのみ g1 ⊆ g2 を適用し、1着1艇のときは無効。g2 ⊆ g3 は常に有効。
     for r1 in range(1, min(3, len(cand_1) + 1)):
         for g1 in combinations(cand_1, r1):
             g1_set = set(g1)
+            cand_2 = sorted(cand_2_base | g1_set)[:5] if len(g1_set) >= 2 else sorted(cand_2_base)[:5]
             for cnt2 in range(1, min(5, len(cand_2) + 1)):
                 for g2 in combinations(cand_2, cnt2):
                     g2_set = set(g2)
-                    if not g1_set.issubset(g2_set):
+                    if len(g1_set) >= 2 and not g1_set.issubset(g2_set):
                         continue
+                    cand_3 = sorted(cand_3_base | g2_set)[:6]
                     for r3 in range(2, min(7, len(cand_3) + 1)):
                         for g3 in combinations(cand_3, r3):
                             g3_set = set(g3)
@@ -505,8 +507,9 @@ def build_best_formation(
         evs = [lookup[c]["ev"] for c in combos]
         odds_list = [lookup[c]["odds"] for c in combos if lookup[c]["odds"] > 0]
         g1_fb = sorted(list({int(float(c.split("-")[0])) for c in combos}))
-        g2_fb = sorted(set({int(float(c.split("-")[1])) for c in combos}) | set(g1_fb))
-        g3_fb = sorted(set({int(float(c.split("-")[2])) for c in combos}) | set(g2_fb))
+        g2_raw = {int(float(c.split("-")[1])) for c in combos}
+        g2_fb = sorted(g2_raw | set(g1_fb)) if len(g1_fb) >= 2 else sorted(g2_raw)
+        g3_fb = sorted({int(float(c.split("-")[2])) for c in combos} | set(g2_fb))
         best_candidate = {
             "g1": g1_fb,
             "g2": g2_fb,
