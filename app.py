@@ -635,20 +635,27 @@ with tab1:
             render_mascot("このレースの公式買い目だよ！本線と狙い目を分けて表示するね。")
             render_locked_saved_picks(existing_df)
         else:
-            with st.spinner("レース情報・公開タイミングを確認中..."):
+            current_dt = now_jst()
+            deadline_dt = _get_race_deadline_dt(hd, jcd, rno, "")
+            if deadline_dt is not None:
+                rem_minutes = (deadline_dt - current_dt).total_seconds() / 60.0
+                if rem_minutes > 10.0:
+                    st.info("予想を作成中です")
+                    st.stop()
+
+            with st.spinner("レース情報・オッズ取得＆フォーメーション算出中..."):
                 try:
                     race = get_racelist(hd, jcd, rno)
                     if race["boats"].empty:
                         st.warning("レースデータが見つかりませんでした。")
                     else:
-                        current_dt = now_jst()
-                        deadline_dt = _get_race_deadline_dt(hd, jcd, rno, race.get("deadline", ""))
-
-                        if deadline_dt is not None:
-                            rem_minutes = (deadline_dt - current_dt).total_seconds() / 60.0
-                            if rem_minutes > 10.0:
-                                st.info("予想を作成中です")
-                                st.stop()
+                        if deadline_dt is None:
+                            deadline_dt_fallback = _get_race_deadline_dt(hd, jcd, rno, race.get("deadline", ""))
+                            if deadline_dt_fallback is not None:
+                                rem_minutes = (deadline_dt_fallback - current_dt).total_seconds() / 60.0
+                                if rem_minutes > 10.0:
+                                    st.info("予想を作成中です")
+                                    st.stop()
 
                         before = get_beforeinfo(hd, jcd, rno)
                         odds = get_odds3t(hd, jcd, rno)
