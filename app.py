@@ -533,7 +533,7 @@ def style_racelist_df(df: pd.DataFrame):
         ("チルト", "{:.1f}"),
         ("展示ST", "{:.2f}"),
     ]:
-        if col in df.columns:
+        if col in df.columns and pd.api.types.is_numeric_dtype(df[col]):
             fmt_map[col] = spec
 
     target_cols = [col for col in ["枠番", "展示進入"] if col in df.columns]
@@ -667,8 +667,20 @@ with tab1:
                         ex_df = pd.DataFrame.from_dict(before["ex_data"], orient="index").reset_index().rename(columns={"index": "枠番"})
                         merged = pd.merge(race["boats"], ex_df, on="枠番", how="left")
 
+                        disp_merged = merged.copy()
+                        for col, fmt in [("展示タイム", "{:.2f}"), ("展示ST", "{:.2f}")]:
+                            if col in disp_merged.columns:
+                                def _fmt_ex(v, _fmt=fmt):
+                                    if v is None or pd.isna(v):
+                                        return "未発表"
+                                    try:
+                                        return _fmt.format(float(v))
+                                    except Exception:
+                                        return "未発表"
+                                disp_merged[col] = disp_merged[col].apply(_fmt_ex)
+
                         st.subheader(f"{selected_jcd} {rno}R（締切: {race['deadline']} / 風速: {_round2(before['wind_speed']):.2f}m / 波高: {_round2(before['wave_height']):.2f}cm）")
-                        st.dataframe(style_racelist_df(merged), width="stretch", hide_index=True)
+                        st.dataframe(style_racelist_df(disp_merged), width="stretch", hide_index=True)
 
                         if not odds:
                             st.info("3連単オッズが未発売、または確定後のためフォーメーションを算出できません。")

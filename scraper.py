@@ -30,7 +30,6 @@ def get_racelist(hd: str, jcd: str, rno: int) -> dict:
     soup = fetch_soup(url)
 
     deadline = "不明"
-    # 1R〜12Rが横並びになっている締切一覧テーブルから rno に対応する時刻を取得
     for table in soup.select("table"):
         rows = table.select("tr")
         for r_idx, tr in enumerate(rows):
@@ -53,7 +52,6 @@ def get_racelist(hd: str, jcd: str, rno: int) -> dict:
         if deadline != "不明":
             break
 
-    # 見つからない場合のフォールバック
     if deadline == "不明":
         for td in soup.select("table td"):
             txt = td.get_text(strip=True)
@@ -75,7 +73,6 @@ def get_racelist(hd: str, jcd: str, rno: int) -> dict:
         st_m = re.search(r"F\d+\s+L\d+\s+(\d+\.\d{2})", txt)
         avg_st = float(st_m.group(1)) if st_m else 0.17
 
-        # tbody内の各tdテキストから勝率・2連率候補を抽出（平均STや体重などの混入を除外）
         td_texts = [td.get_text(" ", strip=True) for td in tb.select("td")]
         rate_vals = []
         for t in td_texts:
@@ -111,7 +108,10 @@ def get_beforeinfo(hd: str, jcd: str, rno: int) -> dict:
     url = f"https://www.boatrace.jp/owpc/pc/race/beforeinfo?rno={rno}&jcd={jcd}&hd={hd}"
     soup = fetch_soup(url)
 
-    ex_data = {i: {"展示タイム": 6.80, "チルト": 0.0, "展示進入": i, "展示ST": 0.17} for i in range(1, 7)}
+    ex_data = {
+        i: {"展示タイム": None, "チルト": 0.0, "展示進入": i, "展示ST": None}
+        for i in range(1, 7)
+    }
 
     tbodies = soup.select("div.table1 table tbody.is-fs12")
     for idx, tb in enumerate(tbodies[:6], start=1):
