@@ -1,6 +1,7 @@
 import re
 import time
 import pickle
+from itertools import combinations
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import pandas as pd
@@ -20,12 +21,9 @@ MODEL_PATH = "kyotei_lgb_model.pkl"
 OFFICIAL_CONFIG = {
     "main_pts_min": 4,
     "main_pts_max": 8,
-    "main_max_odds": 60.00,
     "ana_pts_min": 4,
     "ana_pts_max": 8,
-    "ana_min_odds": 18.00,
-    "ana_max_odds": 180.00,
-    "ana_min_ev": 1.15,
+    "ana_min_ev": 1.10,
     "bet_unit": 100
 }
 
@@ -56,77 +54,134 @@ def build_best_formation(
     min_pts: int = 4,
     max_pts: int = 8,
     exclude_combos: set | None = None,
+    exclude_1st_boats: set | None = None,
     mode: str = "main",
-    min_odds: float = 1.00,
-    max_odds: float = 999.00,
     main_sum_prob: float = 0.00,
-    ana_min_ev: float = 1.00
+    ana_min_ev: float = 1.10
 ) -> dict | None:
     if exclude_combos is None:
         exclude_combos = set()
+    if exclude_1st_boats is None:
+        exclude_1st_boats = set()
 
-    df = ev_df[
-        (ev_df["直前オッズ"] >= min_odds) &
-        (ev_df["直前オッズ"] <= max_odds) &
-        (~ev_df["買い目"].isin(exclude_combos))
-    ].copy()
-
-    if df.empty:
+    valid_df = ev_df[ev_df["直前オッズ"] > 0].copy()
+    if valid_df.empty:
         return None
 
-    prob_map = dict(zip(df["買い目"], df["AI的中確率(%)"].apply(r2) / 100.0))
-    ev_map = dict(zip(df["買い目"], df["期待値(EV)"].apply(r2)))
-    odds_map = dict(zip(df["買い目"], df["直前オッズ"].apply(r2)))
+    lookup = {
+        str(r["買い目"]): {
+            "prob": r2(r["AI的中確率(%)"]) / 100.0,
+            "odds": r2(r["直前オッズ"]),
+            "ev": r2(r["期待値(EV)"]),
+        }
+        for _, r in valid_df.iterrows()
+    }
 
-    boats = [1, 2, 3, 4, 5, 6]
+    boat_1st_score = (
+        valid_df.groupby(valid_df["買い目"].str.split("-").str[0].astype(int))["1着AI確率(%)"]
+        .max()
+        .sort_values(ascending=False)
+    )
+    all_1st_boats = boat_1st_score.index.tolist()
+
+    if mode == "main":
+        cand_1 = all_1st_boats[:2]
+        scored_df = valid_df[~valid_df["買い目"].isin(exclude_combos)].copy()
+        scored_df["score"] = scored_df["AI的中確率(%)"] * (scored_df["期待値(EV)"] ** 0.25)
+    else:
+        alt_1st = [b for b in all_1st_boats if b not in exclude_1st_boats][:3]
+        cand_1 = alt_1st if alt_1st else all_1st_boats[:3]
+        scored_df = valid_df[~valid_df["買い目"].isin(exclude_combos)].copy()
+        if alt_1st:
+            alt_df = scored_df[scored_df["買い目"].str.split("-").str[0].astype(int).isin(alt_1st)]
+            if len(alt_df) >= min_pts:
+                scored_df = alt_df.copy()
+        scored_df["score"] = (scored_df["AI的中確率(%)"] ** 0.5) * (scored_df["期待値(EV)"] ** 1.2)
+
+    if scored_df.empty:
+        return None
+
+    top_rows = scored_df.sort_values("score", ascending=False).head(30)
+    cand_2 = sorted(list({int(x.split("-")[1]) for x in top_rows["買い目"]}))[:4]
+    cand_3 = sorted(list({int(x.split("-")[2]) for x in top_rows["買い目"]}))[:5]
+
     best_res = None
-    best_score = -1e9
+    best_score = -1.0
 
-    for a in boats:
-        f1 = [a]
-        for b_mask in range(1, 64):
-            f2 = [b for b in boats if (b_mask >> (b - 1)) & 1 and b != a]
-            if not f2 or len(f2) > 4:
-                continue
-            for c_mask in range(1, 64):
-                f3 = [c for c in boats if (c_mask >> (c - 1)) & 1]
-                if not f3 or len(f3) > 5:
-                    continue
+    for r1 in range(1, min(3, len(cand_1) + 1)):
+        for g1 in combinations(cand_1, r1):
+            for r2 in range(1, min(4, len(cand_2) + 1)):
+                for g2 in combinations(cand_2, r2):
+                    for r3 in range(2, min(6, len(cand_3) + 1)):
+                        for g3 in combinations(cand_3, r3):
+                            combos = expand_formation(list(g1), list(g2), list(g3))
+                            pts = len(combos)
+                            if not (min_pts <= pts <= max_pts):
+                                continue
+                            if any(c in exclude_combos or c not in lookup for c in combos):
+                                continue
 
-                combos = expand_formation(f1, f2, f3)
-                pts = len(combos)
-                if pts < min_pts or pts > max_pts:
-                    continue
-                if any(c not in prob_map for c in combos):
-                    continue
+                            probs = [lookup[c]["prob"] for c in combos]
+                            evs = [lookup[c]["ev"] for c in combos]
+                            odds_list = [lookup[c]["odds"] for c in combos]
 
-                sum_prob = sum(prob_map[c] for c in combos)
-                mean_ev = sum(ev_map[c] for c in combos) / pts
-                min_o = min(odds_map[c] for c in combos)
-                max_o = max(odds_map[c] for c in combos)
+                            sum_prob = sum(probs)
+                            avg_ev = sum(evs) / pts
 
-                if mode == "main":
-                    if main_sum_prob > 0 and sum_prob < main_sum_prob * 0.45:
-                        continue
-                    score = sum_prob * 100.0 + mean_ev * 2.5 - pts * 0.35
-                else:
-                    if mean_ev < ana_min_ev:
-                        continue
-                    score = mean_ev * 12.0 + sum_prob * 40.0 - pts * 0.25
+                            if mode == "main":
+                                if main_sum_prob > 0 and sum_prob < main_sum_prob * 0.45:
+                                    continue
+                                score = sum_prob * 100.0 + avg_ev * 2.5 - pts * 0.35
+                            else:
+                                if avg_ev < ana_min_ev:
+                                    continue
+                                score = avg_ev * 12.0 + (sum_prob ** 0.6) * 40.0 - pts * 0.25
 
-                if score > best_score:
-                    best_score = score
-                    best_res = {
-                        "f1": f1,
-                        "f2": f2,
-                        "f3": f3,
-                        "combos": combos,
-                        "pts": pts,
-                        "sum_prob": r2(sum_prob),
-                        "mean_ev": r2(mean_ev),
-                        "min_odds": r2(min_o),
-                        "max_odds": r2(max_o)
-                    }
+                            if score > best_score:
+                                best_score = score
+                                best_res = {
+                                    "f1": sorted(list(g1)),
+                                    "f2": sorted(list(g2)),
+                                    "f3": sorted(list(g3)),
+                                    "combos": combos,
+                                    "pts": pts,
+                                    "sum_prob": r2(sum_prob * 100),
+                                    "mean_ev": r2(avg_ev),
+                                    "min_odds": r2(min(odds_list)),
+                                    "max_odds": r2(max(odds_list))
+                                }
+
+    if best_res is None:
+        if mode == "ana":
+            return None
+        ranked_combos = [
+            str(c) for c in scored_df.sort_values("score", ascending=False)["買い目"].tolist()
+            if str(c) not in exclude_combos and str(c) in lookup
+        ]
+        target_cnt = min(max_pts, max(min_pts, len(ranked_combos)))
+        combos = ranked_combos[:target_cnt]
+        if not combos:
+            return None
+
+        probs = [lookup[c]["prob"] for c in combos]
+        evs = [lookup[c]["ev"] for c in combos]
+        odds_list = [lookup[c]["odds"] for c in combos]
+        best_res = {
+            "f1": sorted(list({int(c.split("-")[0]) for c in combos})),
+            "f2": sorted(list({int(c.split("-")[1]) for c in combos})),
+            "f3": sorted(list({int(c.split("-")[2]) for c in combos})),
+            "combos": combos,
+            "pts": len(combos),
+            "sum_prob": r2(sum(probs) * 100),
+            "mean_ev": r2(sum(evs) / len(evs)),
+            "min_odds": r2(min(odds_list)),
+            "max_odds": r2(max(odds_list))
+        }
+
+    if mode == "ana" and best_res is not None:
+        if best_res["mean_ev"] < ana_min_ev or (main_sum_prob >= 55.0 and best_res["mean_ev"] < 1.30):
+            return None
+
     return best_res
 
 def generate_official_formations(ev_df: pd.DataFrame) -> tuple[dict | None, dict | None]:
@@ -135,18 +190,15 @@ def generate_official_formations(ev_df: pd.DataFrame) -> tuple[dict | None, dict
         ev_df,
         min_pts=cfg["main_pts_min"],
         max_pts=cfg["main_pts_max"],
-        mode="main",
-        min_odds=1.00,
-        max_odds=cfg["main_max_odds"]
+        mode="main"
     )
     ana_form = build_best_formation(
         ev_df,
         min_pts=cfg["ana_pts_min"],
         max_pts=cfg["ana_pts_max"],
         exclude_combos=set(main_form["combos"]) if main_form else set(),
+        exclude_1st_boats=set(main_form["f1"]) if main_form and len(main_form["f1"]) == 1 else set(),
         mode="ana",
-        min_odds=cfg["ana_min_odds"],
-        max_odds=cfg["ana_max_odds"],
         main_sum_prob=main_form["sum_prob"] if main_form else 0.00,
         ana_min_ev=cfg["ana_min_ev"]
     )
@@ -269,8 +321,7 @@ def run_auto_bot(window_min_before: int = 12, window_min_after: int = 1, force_t
                 before = get_beforeinfo(hd, jcd, rno)
                 ex_data = before.get("ex_data", {}) if isinstance(before, dict) else {}
                 if not ex_data:
-                    print("     展示情報未公開のためスキップ")
-                    continue
+                    before = {"ex_data": {}, "wind_speed": 2, "wave_height": 2}
 
                 odds_map = get_odds3t(hd, jcd, rno)
                 if not odds_map:
