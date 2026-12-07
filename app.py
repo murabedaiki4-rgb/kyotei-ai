@@ -221,7 +221,7 @@ def _clean_venue_name_no_num(raw_venue: str) -> str:
     return s.strip()
 
 def render_today_hit_races(day_logs: pd.DataFrame):
-    """本日の的中レースを1レース1行で表示する"""
+    """本日の的中レースを1レース1行で表示する（投資額は同一レースの全買い目合計）"""
     st.subheader("本日の的中レース")
 
     if day_logs is None or day_logs.empty:
@@ -230,17 +230,6 @@ def render_today_hit_races(day_logs: pd.DataFrame):
 
     df = day_logs.copy()
 
-    # 確定済みの行があれば絞り込み
-    if "確定済" in df.columns:
-        settled_mask = df["確定済"].astype(str).str.lower().isin(["true", "1", "yes"])
-        if settled_mask.any():
-            df = df[settled_mask].copy()
-
-    if df.empty:
-        st.caption("本日の的中レースはまだありません。")
-        return
-
-    # 投資額・払戻金の列名解決
     stake_col = next((c for c in ["投資額", "賭け金", "金額"] if c in df.columns), None)
     payout_col = next((c for c in ["払戻金", "払戻", "払戻額"] if c in df.columns), None)
     rno_col = next((c for c in ["rno", "R", "レース"] if c in df.columns), None)
@@ -252,19 +241,11 @@ def render_today_hit_races(day_logs: pd.DataFrame):
 
     df["_stake"] = pd.to_numeric(df[stake_col], errors="coerce").fillna(0).astype(int)
     df["_payout"] = pd.to_numeric(df[payout_col], errors="coerce").fillna(0).astype(int)
+    df["_rno_num"] = pd.to_numeric(
+        df[rno_col].astype(str).str.extract(r"(\d+)", expand=False),
+        errors="coerce"
+    ).fillna(0).astype(int)
 
-    # 的中行の判定（払戻金 > 0 または 的中フラグ）
-    is_hit = df["_payout"] > 0
-    if "的中" in df.columns:
-        hit_flag = df["的中"].astype(str).str.lower().isin(["true", "1", "yes", "的中", "hit"])
-        is_hit = is_hit | hit_flag
-
-    hit_df = df[is_hit].copy()
-    if hit_df.empty:
-        st.caption("本日の的中レースはまだありません。")
-        return
-
-    # 場名（数字なし）とレース数（例: 8R）を生成
     def _resolve_venue(row):
         if "jcd" in row and pd.notna(row["jcd"]):
             jcd_pad = str(row["jcd"]).zfill(2)
@@ -277,29 +258,44 @@ def render_today_hit_races(day_logs: pd.DataFrame):
                     return cleaned
         return str(row.get("jcd", ""))
 
-    hit_df["_venue"] = hit_df.apply(_resolve_venue, axis=1)
-    hit_df["_rno_num"] = pd.to_numeric(
-        hit_df[rno_col].astype(str).str.extract(r"(\d+)", expand=False),
-        errors="coerce"
-    ).fillna(0).astype(int)
+    df["_venue"] = df.apply(_resolve_venue, axis=1)
+    df["_race_key"] = df["_venue"].astype(str) + "_" + df["_rno_num"].astype(str)
+
+    # 同一レースの全買い目（的中・不的中問わず）の投資額合計を算出
+    race_stake_map = df.groupby("_race_key")["_stake"].sum().to_dict()
+
+    if "確定済" in df.columns:
+        settled_mask = df["確定済"].astype(str).str.lower().isin(["true", "1", "yes"])
+        if settled_mask.any():
+            df = df[settled_mask].copy()
+
+    is_hit = df["_payout"] > 0
+    if "的中" in df.columns:
+        hit_flag = df["的中"].astype(str).str.lower().isin(["true", "1", "yes", "的中", "hit"])
+        is_hit = is_hit | hit_flag
+
+    hit_df = df[is_hit].copy()
+    if hit_df.empty:
+        st.caption("本日の的中レースはまだありません。")
+        return
+
     hit_df["_race_label"] = hit_df["_rno_num"].apply(lambda n: f"{n}R" if n > 0 else "-")
     hit_df["_combo"] = hit_df[combo_col].astype(str).str.strip()
 
-    # 1レース1行に集約
     grouped = (
-        hit_df.groupby(["_venue", "_rno_num", "_race_label"], sort=False, as_index=False)
+        hit_df.groupby(["_race_key", "_venue", "_rno_num", "_race_label"], sort=False, as_index=False)
         .agg(
             _hit_combos=("_combo", lambda s: " / ".join(dict.fromkeys([x for x in s if x]))),
-            _invest=("_stake", "sum"),
             _payout=("_payout", "sum"),
         )
     )
 
     rows_html = []
     for _, r in grouped.iterrows():
-        invest_val = int(r["_invest"])
+        race_key = r["_race_key"]
+        race_invest_val = int(race_stake_map.get(race_key, 0))
         payout_val = int(r["_payout"])
-        plus_mark = ' <span title="収支プラス">🎯</span>' if (payout_val - invest_val) > 0 else ""
+        plus_mark = ' <span title="収支プラス">🎯</span>' if (payout_val - race_invest_val) > 0 else ""
         combo_badges = render_combo_badges_html(r["_hit_combos"])
 
         rows_html.append(
@@ -307,7 +303,7 @@ def render_today_hit_races(day_logs: pd.DataFrame):
             f"<td style='font-weight:700;'>{r['_venue']}</td>"
             f"<td>{r['_race_label']}</td>"
             f"<td>{combo_badges}</td>"
-            f"<td style='text-align:right;'>{invest_val:,}円</td>"
+            f"<td style='text-align:right;'>{race_invest_val:,}円</td>"
             f"<td style='text-align:right; font-weight:700;'>{payout_val:,}円{plus_mark}</td>"
             f"</tr>"
         )
