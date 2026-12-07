@@ -1,4 +1,4 @@
-﻿import re
+import re
 import traceback
 import time
 import pickle
@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from scraper import JCD_MAP, fetch_soup, get_racelist, get_beforeinfo, get_odds3t
-from train import build_features, FEATURE_COLS
+from train import build_features, FEATURE_COLS, get_daily_schedule_fast
 from logger import (
     get_today_active_venues,
     get_existing_prediction,
@@ -263,9 +263,10 @@ def predict_trifecta_ev(model_bundle, race_boats: pd.DataFrame, before_info: dic
     return res_df.sort_values("期待値(EV)", ascending=False).reset_index(drop=True)
 
 def get_venue_deadlines(hd: str, jcd: str) -> dict[int, str]:
-    """指定場の1R〜12Rの締切予定時刻(HH:MM)を出走表ページから一括取得"""
-    url = f"https://www.boatrace.jp/owpc/pc/race/racelist?rno=1&jcd={jcd}&hd={hd}"
-    deadlines = {}
+    """指定場の1R〜12Rの締切予定時刻(HH:MM)を取得（出走表＋スケジュールフォールバック）"""
+    jcd_pad = str(jcd).zfill(2)
+    url = f"https://www.boatrace.jp/owpc/pc/race/racelist?rno=1&jcd={jcd_pad}&hd={hd}"
+    deadlines: dict[int, str] = {}
     try:
         soup = fetch_soup(url)
         for table in soup.find_all("table"):
@@ -275,12 +276,24 @@ def get_venue_deadlines(hd: str, jcd: str) -> dict[int, str]:
                 if len(times) >= 12:
                     for idx in range(12):
                         deadlines[idx + 1] = times[idx].zfill(5)
-                    return deadlines
+                    break
     except Exception:
         pass
+
+    try:
+        sched = get_daily_schedule_fast(hd)
+        for item in sched:
+            if str(item.get("jcd", "")).zfill(2) == jcd_pad:
+                r_num = int(item.get("R", 0))
+                dl_val = str(item.get("締切時刻", "")).strip()
+                if 1 <= r_num <= 12 and re.match(r"^[0-2]?\d:[0-5]\d$", dl_val):
+                    deadlines[r_num] = dl_val.zfill(5)
+    except Exception:
+        pass
+
     return deadlines
 
-def run_auto_bot(window_min_before: int = 15, window_min_after: int = 10, force_test: bool = False):
+def run_auto_bot(max_diff_min: float = 15.0, min_diff_min: float = 1.0, force_test: bool = False):
     now = datetime.now(JST)
     hd = now.strftime("%Y%m%d")
     print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')} JST] 自動監視Bot起動 (hd={hd})")
@@ -300,8 +313,9 @@ def run_auto_bot(window_min_before: int = 15, window_min_after: int = 10, force_
     recorded_races = 0
 
     for jcd in active_jcds:
-        venue_name = JCD_MAP.get(jcd, jcd)
-        deadlines = get_venue_deadlines(hd, jcd)
+        jcd_pad = str(jcd).zfill(2)
+        venue_name = JCD_MAP.get(jcd_pad, jcd_pad)
+        deadlines = get_venue_deadlines(hd, jcd_pad)
         if not deadlines:
             continue
 
@@ -315,29 +329,30 @@ def run_auto_bot(window_min_before: int = 15, window_min_after: int = 10, force_
             diff_min = (dl_dt - now).total_seconds() / 60.0
 
             if not force_test:
-                if not (window_min_after <= diff_min <= window_min_before):
+                # 締切15分前〜締切1分前までを対象にする
+                if not (min_diff_min <= diff_min <= max_diff_min):
                     continue
 
-            existing = get_existing_prediction(hd, jcd, rno)
+            existing = get_existing_prediction(hd, jcd_pad, rno)
             if not existing.empty:
                 continue
 
             print(f"  -> [対象] {venue_name} {rno}R (締切 {dl_str}, 残り {diff_min:.2f}分) 予想生成中...")
             try:
-                race = get_racelist(hd, jcd, rno)
+                race = get_racelist(hd, jcd_pad, rno)
                 if not race or race["boats"].empty:
                     continue
 
-                before = get_beforeinfo(hd, jcd, rno)
+                before = get_beforeinfo(hd, jcd_pad, rno)
                 if not isinstance(before, dict):
                     before = {"ex_data": {}, "wind_speed": 2, "wave_height": 2}
 
-                odds_map = get_odds3t(hd, jcd, rno)
+                odds_map = get_odds3t(hd, jcd_pad, rno)
                 if not odds_map:
                     print("     3連単オッズ未取得のためスキップ")
                     continue
 
-                ev_df = predict_trifecta_ev(model_bundle, race["boats"], before, odds_map, jcd)
+                ev_df = predict_trifecta_ev(model_bundle, race["boats"], before, odds_map, jcd_pad)
                 main_form, ana_form = generate_official_formations(ev_df)
 
                 category_map: dict[str, str] = {}
@@ -361,7 +376,7 @@ def run_auto_bot(window_min_before: int = 15, window_min_after: int = 10, force_
                 picks_df["区分"] = picks_df["買い目"].map(category_map).fillna("本線")
                 saved = save_predictions(
                     hd=hd,
-                    jcd=jcd,
+                    jcd=jcd_pad,
                     rno=rno,
                     picks_df=picks_df,
                     bet_unit=OFFICIAL_CONFIG["bet_unit"],
@@ -386,5 +401,3 @@ def run_auto_bot(window_min_before: int = 15, window_min_after: int = 10, force_
 
 if __name__ == "__main__":
     run_auto_bot()
-
-
