@@ -143,16 +143,31 @@ def _write_all_df(ws, df: pd.DataFrame):
 def get_today_active_venues(hd: str) -> list[str]:
     """指定日(YYYYMMDD)に開催されている場コード一覧を取得"""
     url = f"https://www.boatrace.jp/owpc/pc/race/index?hd={hd}"
+    jcds = []
     try:
         soup = fetch_soup(url)
-        jcds = []
         for a in soup.find_all("a", href=True):
             m = re.search(r"jcd=(\d{2})", a["href"])
             if m and m.group(1) in JCD_MAP and m.group(1) not in jcds:
                 jcds.append(m.group(1))
-        return sorted(jcds)
-    except Exception:
+        if jcds:
+            return sorted(jcds)
+    except Exception as e:
+        print(f"  -> [get_today_active_venues] boatrace.jp fetch failed ({e}), trying B-file fallback")
+
+    try:
+        from train import get_daily_schedule_fast
+        schedule = get_daily_schedule_fast(hd)
+        fallback_jcds = sorted({
+            str(item.get("jcd", "")).zfill(2)
+            for item in schedule
+            if str(item.get("jcd", "")).zfill(2) in JCD_MAP
+        })
+        return fallback_jcds
+    except Exception as e:
+        print(f"  -> [get_today_active_venues] fallback failed: {e}")
         return []
+
 
 def get_race_result(hd: str, jcd: str, rno: int) -> dict:
     """レース結果ページから確定3連単の着順と100円あたり払戻金を取得"""
