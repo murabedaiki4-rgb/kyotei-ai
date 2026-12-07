@@ -27,20 +27,34 @@ def build_features(df_boats: pd.DataFrame, before_info: dict, jcd: str) -> pd.Da
     df = pd.merge(df_boats, ex_df, on="枠番", how="left")
 
     df["jcd"] = int(jcd)
-    df["級別数値"] = df["級別"].map(GRADE_MAP).fillna(2)
-    df["風速"] = before_info["wind_speed"]
-    df["波高"] = before_info["wave_height"]
+    df["級別数値"] = pd.to_numeric(df["級別"].map(GRADE_MAP), errors="coerce").fillna(2).astype(float)
+    df["風速"] = pd.to_numeric(before_info.get("wind_speed", 2), errors="coerce")
+    df["波高"] = pd.to_numeric(before_info.get("wave_height", 2), errors="coerce")
 
-    df["展示タイム"] = df["展示タイム"].fillna(df["展示タイム"].mean()).fillna(6.80)
-    df["展示ST"] = df["展示ST"].fillna(df["平均ST"])
-    df["展示進入"] = df["展示進入"].fillna(df["枠番"])
+    num_cols = [
+        "枠番", "全国勝率", "全国2連率", "当地勝率", "モーター2連率",
+        "平均ST", "展示タイム", "チルト", "展示進入", "展示ST", "風速", "波高"
+    ]
+    for col in num_cols:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").astype(float)
+        else:
+            df[col] = np.nan
 
-    df["勝率_レース内差"] = df["全国勝率"] - df["全国勝率"].mean()
-    df["モーター_レース内差"] = df["モーター2連率"] - df["モーター2連率"].mean()
-    df["展示タイム_レース内差"] = df["展示タイム"] - df["展示タイム"].mean()
-    df["展示タイム順位"] = df["展示タイム"].rank(ascending=True, method="min")
-    df["ST_レース内差"] = df["展示ST"] - df["展示ST"].mean()
-    df["進入変化"] = df["展示進入"] - df["枠番"]
+    df["展示タイム"] = df["展示タイム"].fillna(df["展示タイム"].mean()).fillna(6.80).astype(float)
+    df["チルト"] = df["チルト"].fillna(0.0).astype(float)
+    df["展示ST"] = df["展示ST"].fillna(df["平均ST"]).fillna(0.17).astype(float)
+    df["展示進入"] = df["展示進入"].fillna(df["枠番"]).astype(float)
+
+    df["勝率_レース内差"] = (df["全国勝率"] - df["全国勝率"].mean()).astype(float)
+    df["モーター_レース内差"] = (df["モーター2連率"] - df["モーター2連率"].mean()).astype(float)
+    df["展示タイム_レース内差"] = (df["展示タイム"] - df["展示タイム"].mean()).astype(float)
+    df["展示タイム順位"] = df["展示タイム"].rank(ascending=True, method="min").astype(float)
+    df["ST_レース内差"] = (df["展示ST"] - df["展示ST"].mean()).astype(float)
+    df["進入変化"] = (df["展示進入"] - df["枠番"]).astype(float)
+
+    for col in FEATURE_COLS:
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0).astype(float)
 
     return df
 
