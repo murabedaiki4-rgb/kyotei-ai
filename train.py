@@ -351,9 +351,24 @@ def _decode_lh5(comp_data: bytes, orig_size: int) -> bytes:
 
 def download_lzh_text(url: str) -> str:
     """公式LZHファイルをダウンロードしPure Pythonで展開してShift-JIS文字列を返す"""
-    res = requests.get(url, timeout=15)
-    if res.status_code != 200:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "*/*",
+    }
+    try:
+        res = requests.get(url, headers=headers, timeout=15)
+    except Exception as e:
+        print(f"[download_lzh_text] request error url={url}: {e}")
         return ""
+
+    if res.status_code != 200:
+        print(f"[download_lzh_text] non-200 status={res.status_code} url={url}")
+        return ""
+
     buf = res.content
     idx = 0
     texts = []
@@ -378,7 +393,12 @@ def download_lzh_text(url: str) -> str:
         elif method == "-lh0-":
             texts.append(comp_data.decode("cp932", errors="ignore"))
         idx = data_start + comp_size
-    return "\n".join(texts)
+
+    joined = "\n".join(texts)
+    if not joined:
+        print(f"[download_lzh_text] empty extracted text len(buf)={len(buf)} url={url}")
+    return joined
+
 
 def parse_b_file(text: str, hd: str) -> dict:
     """番組表ファイル(Bファイル)から全場・全レースの選手級別・勝率・モーター2連率を漏れなく抽出"""
