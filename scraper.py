@@ -73,21 +73,38 @@ def get_racelist(hd: str, jcd: str, rno: int) -> dict:
         st_m = re.search(r"F\d+\s+L\d+\s+(\d+\.\d{2})", txt)
         avg_st = float(st_m.group(1)) if st_m else 0.17
 
-        td_texts = [td.get_text(" ", strip=True) for td in tb.select("td")]
-        rate_vals = []
-        for t in td_texts:
+        # 出走表の数値セルは「3つの数値」が1セルにまとまっている:
+        #   [全国 勝率/2連率/3連率] [当地 勝率/2連率/3連率] [モーター No/2連率/3連率] [ボート No/2連率/3連率]
+        # 旧版は小数を順に拾って rate_vals[2] を当地勝率、rate_vals[5] をモーター2連率としていたが、
+        # 3連率が間に挟まるため実際は「全国3連率」「当地3連率」を読んでいた（学習データと値の範囲が全く違う）。
+        groups = []
+        for td in tb.select("td"):
+            t = td.get_text(" ", strip=True)
             if re.search(r"[FL]\d+", t):
                 continue
-            for num_str in re.findall(r"\d+\.\d{2}", t):
-                val = float(num_str)
-                if 0.0 <= val <= 100.0:
-                    rate_vals.append(val)
+            toks = t.split()
+            if len(toks) == 3 and all(re.fullmatch(r"\d+(\.\d+)?", x) for x in toks):
+                groups.append([float(x) for x in toks])
 
-        nat_win = rate_vals[0] if len(rate_vals) > 0 else 5.0
-        nat_2ren = rate_vals[1] if len(rate_vals) > 1 else 30.0
-        loc_win = rate_vals[2] if len(rate_vals) > 2 else nat_win
-        loc_2ren = rate_vals[3] if len(rate_vals) > 3 else nat_2ren
-        mot_2ren = rate_vals[5] if len(rate_vals) > 5 else (rate_vals[4] if len(rate_vals) > 4 else 30.0)
+        if len(groups) >= 3:
+            nat_win, nat_2ren = groups[0][0], groups[0][1]
+            loc_win, loc_2ren = groups[1][0], groups[1][1]
+            mot_2ren = groups[2][1]
+        else:
+            # フォールバック: 小数を順に拾う（3連率込みの並び）
+            rate_vals = []
+            for td in tb.select("td"):
+                t = td.get_text(" ", strip=True)
+                if re.search(r"[FL]\d+", t):
+                    continue
+                rate_vals += [float(x) for x in re.findall(r"\d+\.\d{2}", t)]
+            pick = lambda i, d: rate_vals[i] if len(rate_vals) > i else d
+            nat_win, nat_2ren = pick(0, 5.0), pick(1, 30.0)
+            loc_win, loc_2ren = pick(3, nat_win), pick(4, nat_2ren)
+            mot_2ren = pick(6, 30.0)
+
+        if nat_win > 10.0 or loc_win > 10.0:
+            print(f"⚠️ [get_racelist] {jcd}#{rno} {idx}号艇: 勝率の値が不自然です (全国={nat_win}, 当地={loc_win})。パースを確認してください。")
 
         boats.append({
             "枠番": idx,
@@ -117,7 +134,7 @@ def get_beforeinfo(hd: str, jcd: str, rno: int) -> dict:
     for idx, tb in enumerate(tbodies[:6], start=1):
         tds = [td.get_text(strip=True) for td in tb.select("td")]
         for val in tds:
-            if re.match(r"^6\.\d{2}$", val):
+            if re.match(r"^[67]\.\d{2}$", val):
                 ex_data[idx]["展示タイム"] = float(val)
             elif re.match(r"^-?\d\.\d$", val):
                 ex_data[idx]["チルト"] = float(val)
@@ -201,3 +218,22 @@ def get_odds3t(hd: str, jcd: str, rno: int) -> dict:
             break
 
     return odds_map
+
+
+if __name__ == "__main__":
+    # 動作確認用: python scraper.py 20261208 02 1
+    # 出力された 全国勝率/当地勝率/モーター2連率 が公式サイトの出走表と一致するか目視で確認してください。
+    import sys
+    from datetime import datetime
+    _hd = sys.argv[1] if len(sys.argv) > 1 else datetime.now().strftime("%Y%m%d")
+    _jcd = sys.argv[2] if len(sys.argv) > 2 else "02"
+    _rno = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+    r = get_racelist(_hd, _jcd, _rno)
+    print("締切:", r["deadline"])
+    print(r["boats"].to_string(index=False))
+    b = get_beforeinfo(_hd, _jcd, _rno)
+    print("風速:", b["wind_speed"], "波高:", b["wave_height"])
+    for k, v in b["ex_data"].items():
+        print(k, v)
+    o = get_odds3t(_hd, _jcd, _rno)
+    print("3連単オッズ件数:", len(o), "例:", list(o.items())[:3])

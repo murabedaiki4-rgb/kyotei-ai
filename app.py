@@ -3,13 +3,13 @@ import re
 import pickle
 import time
 import traceback
-from itertools import combinations
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import streamlit as st
 import pandas as pd
 from scraper import JCD_MAP, get_racelist, get_beforeinfo, get_odds3t
-from train import MODEL_PKL, FEATURE_COLS, build_features, get_daily_schedule_fast
+from train import MODEL_PKL, get_daily_schedule_fast
+from predictor import BET_CONFIG, check_model_bundle, predict_trifecta_ev, build_formations
 from logger import (
     get_existing_prediction,
     get_race_result,
@@ -31,19 +31,7 @@ def _round2(val, default: float = 0.0) -> float:
     except Exception:
         return round(float(default), 2)
 
-st.set_page_config(page_title="競艇3連単期待値AI（公式フォーメーション予想）", layout="wide")
-
-# ==========================================
-# 公式AI予想パラメータ（全ユーザー共通・完全固定）
-# ==========================================
-OFFICIAL_CONFIG = {
-    "main_pts_min": 4,
-    "main_pts_max": 8,
-    "ana_pts_min": 4,
-    "ana_pts_max": 8,
-    "ana_min_ev": 1.10,
-    "bet_unit": 100
-}
+st.set_page_config(page_title="競艇3連単期待値AI（公式予想）", layout="wide")
 
 BOAT_COLORS = {
     1: {"bg": "#FFFFFF", "fg": "#111111", "border": "#CCCCCC", "name": "1号艇(白)"},
@@ -335,273 +323,22 @@ def render_today_hit_races(day_logs: pd.DataFrame):
     )
     st.markdown(table_html, unsafe_allow_html=True)
 
-def expand_formation(g1: list, g2: list, g3: list) -> list:
-    combos = []
-    for a in g1:
-        for b in g2:
-            if b == a:
-                continue
-            for c in g3:
-                if c == a or c == b:
-                    continue
-                combo = f"{int(a)}-{int(b)}-{int(c)}"
-                if combo not in combos:
-                    combos.append(combo)
-    return combos
-
-def _build_combos_df(combos: list, ev_df: pd.DataFrame, category: str) -> pd.DataFrame:
-    ev_map = {str(r["買い目"]): r for _, r in ev_df.iterrows()}
-    rows = []
-    for combo in combos:
-        combo_str = str(combo)
-        if combo_str in ev_map:
-            r = ev_map[combo_str]
-            rows.append({
-                "買い目": combo_str,
-                "区分": category,
-                "AI的中確率(%)": _round2(r["AI的中確率(%)"]),
-                "直前オッズ": _round2(r["直前オッズ"]),
-                "期待値(EV)": _round2(r["期待値(EV)"]),
-                "1着AI確率(%)": _round2(r["1着AI確率(%)"]),
-            })
-        else:
-            c1 = int(float(combo_str.split("-")[0]))
-            sub_1st = ev_df[ev_df["買い目"].str.startswith(f"{c1}-")] if not ev_df.empty else pd.DataFrame()
-            p1_val = _round2(sub_1st["1着AI確率(%)"].max()) if not sub_1st.empty else 0.00
-            rows.append({
-                "買い目": combo_str,
-                "区分": category,
-                "AI的中確率(%)": 0.00,
-                "直前オッズ": 0.00,
-                "期待値(EV)": 0.00,
-                "1着AI確率(%)": p1_val,
-            })
-    return pd.DataFrame(rows)
-
-def build_best_formation(
-    ev_df: pd.DataFrame,
-    min_pts: int,
-    max_pts: int,
-    exclude_combos: set = None,
-    exclude_1st_boats: set = None,
-    mode: str = "main",
-    main_sum_prob: float = 0.00,
-    ana_min_ev: float = 1.10
-) -> dict:
-    if exclude_combos is None:
-        exclude_combos = set()
-    if exclude_1st_boats is None:
-        exclude_1st_boats = set()
-
-    if ev_df is None or ev_df.empty:
-        return None
-
-    base_df = ev_df.copy()
-    lookup = {
-        str(r["買い目"]): {
-            "prob": _round2(r["AI的中確率(%)"]) / 100.0,
-            "odds": _round2(r["直前オッズ"]),
-            "ev": _round2(r["期待値(EV)"]),
-        }
-        for _, r in base_df.iterrows()
-    }
-
-    boat_1st_score = (
-        base_df.groupby(base_df["買い目"].str.split("-").str[0].apply(lambda x: int(float(x))))["1着AI確率(%)"]
-        .max()
-        .sort_values(ascending=False)
-    )
-    all_1st_boats = [int(x) for x in boat_1st_score.index.tolist()]
-
-    has_positive_odds = (base_df["直前オッズ"] > 0).any()
-
-    if mode == "main":
-        cand_1 = all_1st_boats[:2]
-        scored_df = base_df[~base_df["買い目"].isin(exclude_combos)].copy()
-        if has_positive_odds:
-            scored_df["score"] = scored_df["AI的中確率(%)"] * (scored_df["期待値(EV)"].clip(lower=0.01) ** 0.25)
-        else:
-            scored_df["score"] = scored_df["AI的中確率(%)"]
-    else:
-        if not has_positive_odds:
-            return None
-        alt_1st = [b for b in all_1st_boats if b not in exclude_1st_boats][:3]
-        cand_1 = alt_1st if alt_1st else all_1st_boats[:3]
-        scored_df = base_df[~base_df["買い目"].isin(exclude_combos)].copy()
-        if alt_1st:
-            alt_df = scored_df[scored_df["買い目"].str.split("-").str[0].apply(lambda x: int(float(x))).isin(alt_1st)]
-            if len(alt_df) >= min_pts:
-                scored_df = alt_df.copy()
-        scored_df["score"] = (scored_df["AI的中確率(%)"] ** 0.5) * (scored_df["期待値(EV)"].clip(lower=0.0) ** 1.2)
-
-    if scored_df.empty:
-        return None
-
-    top_rows = scored_df.sort_values("score", ascending=False).head(30)
-    cand_2_base = {int(float(x.split("-")[1])) for x in top_rows["買い目"]}
-    cand_3_base = {int(float(x.split("-")[2])) for x in top_rows["買い目"]}
-
-    best_candidate = None
-    best_total_score = -1.0
-
-    # 1着が複数艇（len(g1) >= 2）のときのみ g1 ⊆ g2 を適用し、1着1艇のときは無効。g2 ⊆ g3 は常に有効。
-    for r1 in range(1, min(3, len(cand_1) + 1)):
-        for g1 in combinations(cand_1, r1):
-            g1_set = set(g1)
-            cand_2 = sorted(cand_2_base | g1_set)[:5] if len(g1_set) >= 2 else sorted(cand_2_base)[:5]
-            for cnt2 in range(1, min(5, len(cand_2) + 1)):
-                for g2 in combinations(cand_2, cnt2):
-                    g2_set = set(g2)
-                    if len(g1_set) >= 2 and not g1_set.issubset(g2_set):
-                        continue
-                    cand_3 = sorted(cand_3_base | g2_set)[:6]
-                    for r3 in range(2, min(7, len(cand_3) + 1)):
-                        for g3 in combinations(cand_3, r3):
-                            g3_set = set(g3)
-                            if not g2_set.issubset(g3_set):
-                                continue
-                            combos = expand_formation(list(g1), list(g2), list(g3))
-                            if not (min_pts <= len(combos) <= max_pts):
-                                continue
-                            if any(c in exclude_combos or c not in lookup for c in combos):
-                                continue
-
-                            probs = [lookup[c]["prob"] for c in combos]
-                            evs = [lookup[c]["ev"] for c in combos]
-                            odds_list = [lookup[c]["odds"] for c in combos if lookup[c]["odds"] > 0]
-
-                            sum_prob = sum(probs)
-                            avg_ev = sum(evs) / len(evs)
-                            if mode == "main":
-                                obj = sum_prob * (max(avg_ev, 0.01) ** 0.2) if has_positive_odds else sum_prob
-                            else:
-                                obj = (sum_prob ** 0.6) * (max(avg_ev, 0.0) ** 1.2)
-
-                            if obj > best_total_score:
-                                best_total_score = obj
-                                best_candidate = {
-                                    "g1": sorted(list(g1)),
-                                    "g2": sorted(list(g2)),
-                                    "g3": sorted(list(g3)),
-                                    "combos": combos,
-                                    "count": len(combos),
-                                    "sum_prob": _round2(sum_prob * 100),
-                                    "avg_ev": _round2(avg_ev),
-                                    "min_odds": _round2(min(odds_list)) if odds_list else 0.00,
-                                    "max_odds": _round2(max(odds_list)) if odds_list else 0.00,
-                                }
-
-    if best_candidate is None:
-        if mode == "ana":
-            return None
-        ranked_combos = [
-            str(c) for c in scored_df.sort_values("score", ascending=False)["買い目"].tolist()
-            if str(c) not in exclude_combos and str(c) in lookup
-        ]
-        target_cnt = min(max_pts, max(min_pts, len(ranked_combos)))
-        combos = ranked_combos[:target_cnt]
-        if not combos:
-            return None
-
-        probs = [lookup[c]["prob"] for c in combos]
-        evs = [lookup[c]["ev"] for c in combos]
-        odds_list = [lookup[c]["odds"] for c in combos if lookup[c]["odds"] > 0]
-        g1_fb = sorted(list({int(float(c.split("-")[0])) for c in combos}))
-        g2_raw = {int(float(c.split("-")[1])) for c in combos}
-        g2_fb = sorted(g2_raw | set(g1_fb)) if len(g1_fb) >= 2 else sorted(g2_raw)
-        g3_fb = sorted({int(float(c.split("-")[2])) for c in combos} | set(g2_fb))
-        best_candidate = {
-            "g1": g1_fb,
-            "g2": g2_fb,
-            "g3": g3_fb,
-            "combos": combos,
-            "count": len(combos),
-            "sum_prob": _round2(sum(probs) * 100),
-            "avg_ev": _round2(sum(evs) / len(evs)),
-            "min_odds": _round2(min(odds_list)) if odds_list else 0.00,
-            "max_odds": _round2(max(odds_list)) if odds_list else 0.00,
-        }
-
-    if mode == "ana" and best_candidate is not None:
-        if best_candidate["avg_ev"] < ana_min_ev or (main_sum_prob >= 55.0 and best_candidate["avg_ev"] < 1.30):
-            return None
-
-    return best_candidate
-
-def generate_official_formations(ev_df: pd.DataFrame) -> tuple[dict, dict]:
-    cfg = OFFICIAL_CONFIG
-    main_form = build_best_formation(
-        ev_df,
-        min_pts=cfg["main_pts_min"],
-        max_pts=cfg["main_pts_max"],
-        mode="main"
-    )
-    ana_form = build_best_formation(
-        ev_df,
-        min_pts=cfg["ana_pts_min"],
-        max_pts=cfg["ana_pts_max"],
-        exclude_combos=set(main_form["combos"]) if main_form else set(),
-        exclude_1st_boats=set(main_form["g1"]) if main_form and len(main_form["g1"]) == 1 else set(),
-        mode="ana",
-        main_sum_prob=main_form["sum_prob"] if main_form else 0.00,
-        ana_min_ev=cfg["ana_min_ev"]
-    )
-    return main_form, ana_form
-
-def render_formation_panel(title: str, form_data: dict, ev_df: pd.DataFrame, is_main: bool = True) -> pd.DataFrame:
+def render_formation_box(title: str, g1: list, g2: list, g3: list, n_pts: int, sum_prob: float, avg_ev: float,
+                         rec_time: str | None = None, is_main: bool = True):
     box_cls = "form-main" if is_main else "form-ana"
     tag_color = "#1d4ed8" if is_main else "#b45309"
-    category = "本線" if is_main else "狙い目"
-
-    combos = list(form_data["combos"])
-    sub_df = _build_combos_df(combos, ev_df, category)
-
-    b1_html = "".join([boat_badge_html(b) for b in form_data["g1"]])
-    b2_html = "".join([boat_badge_html(b) for b in form_data["g2"]])
-    b3_html = "".join([boat_badge_html(b) for b in form_data["g3"]])
-
-    notation = f"{''.join(map(str, form_data['g1']))} - {''.join(map(str, form_data['g2']))} - {''.join(map(str, form_data['g3']))}"
-
-    panel_html = (
-        f'<div class="form-box {box_cls}">'
-        f'<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">'
-        f'<div style="font-size:18px; font-weight:900; color:{tag_color};">{title} 【{notation}】（計 {len(combos)}点）</div>'
-        f'<div style="font-size:13px; font-weight:700; color:#334155;">'
-        f'合成的中率: <b>{_round2(form_data["sum_prob"]):.2f}%</b> ／ 平均EV: <b>{_round2(form_data["avg_ev"]):.2f}</b>'
-        f'</div></div>'
-        f'<div class="form-row"><div class="form-label">1着</div><div>{b1_html}</div></div>'
-        f'<div class="form-row"><div class="form-label">2着</div><div>{b2_html}</div></div>'
-        f'<div class="form-row"><div class="form-label">3着</div><div>{b3_html}</div></div>'
-        f'</div>'
-    )
-    st.markdown(panel_html, unsafe_allow_html=True)
-    return sub_df
-
-def _render_single_locked_group(title: str, group_df: pd.DataFrame, rec_time: str, is_main: bool = True):
-    box_cls = "form-main" if is_main else "form-ana"
-    tag_color = "#1d4ed8" if is_main else "#b45309"
-
-    combos = [str(c) for c in group_df["買い目"].tolist()]
-    g1 = sorted(list({int(float(c.split("-")[0])) for c in combos}))
-    g2 = sorted(list({int(float(c.split("-")[1])) for c in combos}))
-    g3 = sorted(list({int(float(c.split("-")[2])) for c in combos}))
-    b1_html = "".join([boat_badge_html(b) for b in g1])
-    b2_html = "".join([boat_badge_html(b) for b in g2])
-    b3_html = "".join([boat_badge_html(b) for b in g3])
-
-    probs = [_round2(p) / 100.0 for p in group_df["AI的中確率(%)"].tolist()]
-    evs = [_round2(e) for e in group_df["期待値(EV)"].tolist()]
-
-    sum_prob = _round2(sum(probs) * 100)
-    avg_ev = _round2(sum(evs) / len(evs)) if evs else 0.00
     notation = f"{''.join(map(str, g1))} - {''.join(map(str, g2))} - {''.join(map(str, g3))}"
-
+    lock = "🔒 " if rec_time else ""
+    time_html = f' ／ <span class="nowrap-meta">確定: <b>{rec_time}</b></span>' if rec_time else ""
+    b1_html = "".join(boat_badge_html(b) for b in g1)
+    b2_html = "".join(boat_badge_html(b) for b in g2)
+    b3_html = "".join(boat_badge_html(b) for b in g3)
     panel_html = (
         f'<div class="form-box {box_cls}">'
         f'<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">'
-        f'<div style="font-size:18px; font-weight:900; color:{tag_color};">🔒 {title} 【{notation}】（計 {len(combos)}点）</div>'
+        f'<div style="font-size:18px; font-weight:900; color:{tag_color};">{lock}{title} 【{notation}】（計 {n_pts}点）</div>'
         f'<div style="font-size:12px; font-weight:700; color:#334155;">'
-        f'合成的中率: <b>{sum_prob:.2f}%</b> ／ 平均EV: <b>{avg_ev:.2f}</b> ／ <span class="nowrap-meta">確定: <b>{rec_time}</b></span>'
+        f'合成的中率: <b>{_round2(sum_prob):.2f}%</b> ／ 平均EV: <b>{_round2(avg_ev):.2f}</b>{time_html}'
         f'</div></div>'
         f'<div class="form-row"><div class="form-label">1着</div><div>{b1_html}</div></div>'
         f'<div class="form-row"><div class="form-label">2着</div><div>{b2_html}</div></div>'
@@ -609,6 +346,38 @@ def _render_single_locked_group(title: str, group_df: pd.DataFrame, rec_time: st
         f'</div>'
     )
     st.markdown(panel_html, unsafe_allow_html=True)
+
+def render_no_ana_box():
+    st.markdown(
+        '<div class="form-box form-skip">'
+        '<div style="font-size:18px; font-weight:900; margin-bottom:8px;">穴目フォーメーション 【なし】</div>'
+        '<div style="font-size:14px;">本線が圧倒的、または別展開に期待値の基準を満たす形がないため、本線に絞って勝負します。</div>'
+        '</div>',
+        unsafe_allow_html=True
+    )
+
+def _render_saved_group(title: str, group_df: pd.DataFrame, rec_time: str, is_main: bool):
+    """保存済みの買い目（1点ずつの行）からフォーメーションを復元して表示"""
+    combos = [str(c) for c in group_df["買い目"].tolist()]
+    g1 = sorted({int(c.split("-")[0]) for c in combos})
+    g2 = sorted({int(c.split("-")[1]) for c in combos})
+    g3 = sorted({int(c.split("-")[2]) for c in combos})
+    probs = [_round2(p) for p in group_df["AI的中確率(%)"].tolist()]
+    evs = [_round2(e) for e in group_df["期待値(EV)"].tolist()]
+    render_formation_box(title, g1, g2, g3, len(combos), sum(probs),
+                         sum(evs) / len(evs) if evs else 0.0, rec_time, is_main)
+
+def render_live_formations(main_form: dict, ana_form: dict | None):
+    col_m, col_a = st.columns(2)
+    with col_m:
+        render_formation_box("本線フォーメーション", main_form["g1"], main_form["g2"], main_form["g3"],
+                             main_form["count"], main_form["sum_prob"], main_form["avg_ev"], None, True)
+    with col_a:
+        if ana_form:
+            render_formation_box("穴目フォーメーション", ana_form["g1"], ana_form["g2"], ana_form["g3"],
+                                 ana_form["count"], ana_form["sum_prob"], ana_form["avg_ev"], None, False)
+        else:
+            render_no_ana_box()
 
 def render_locked_saved_picks(saved_df: pd.DataFrame):
     if saved_df.empty:
@@ -620,18 +389,15 @@ def render_locked_saved_picks(saved_df: pd.DataFrame):
     main_df = saved_df[cat_series == "本線"]
     ana_df = saved_df[cat_series.isin(["狙い目", "穴目"])]
 
-    if not main_df.empty and not ana_df.empty:
-        col_m, col_a = st.columns(2)
-        with col_m:
-            _render_single_locked_group("本線フォーメーション（確定ロック）", main_df, rec_time, is_main=True)
-        with col_a:
-            _render_single_locked_group("狙い目フォーメーション（確定ロック）", ana_df, rec_time, is_main=False)
-    elif not main_df.empty:
-        _render_single_locked_group("本線フォーメーション（確定ロック）", main_df, rec_time, is_main=True)
-    elif not ana_df.empty:
-        _render_single_locked_group("狙い目フォーメーション（確定ロック）", ana_df, rec_time, is_main=False)
-    else:
-        _render_single_locked_group("公式確定買い目（確定ロック）", saved_df, rec_time, is_main=True)
+    col_m, col_a = st.columns(2)
+    with col_m:
+        if not main_df.empty:
+            _render_saved_group("本線フォーメーション（確定ロック）", main_df, rec_time, True)
+    with col_a:
+        if not ana_df.empty:
+            _render_saved_group("穴目フォーメーション（確定ロック）", ana_df, rec_time, False)
+        else:
+            render_no_ana_box()
 
 def style_racelist_df(df: pd.DataFrame):
     def color_boat_cell(val):
@@ -669,7 +435,12 @@ def load_model():
     if not os.path.exists(MODEL_PKL):
         return None
     with open(MODEL_PKL, "rb") as f:
-        return pickle.load(f)
+        bundle = pickle.load(f)
+    try:
+        check_model_bundle(bundle)
+    except RuntimeError:
+        return "OLD"
+    return bundle
 
 @st.cache_data(ttl=300, show_spinner=False)
 def cached_active_venues(hd_str: str) -> list:
@@ -703,57 +474,12 @@ def _get_race_deadline_dt(hd_str: str, jcd_pad: str, rno: int, race_deadline_str
     except Exception:
         return None
 
-def predict_trifecta_ev(model_bundle, race_boats: pd.DataFrame, before_info: dict, odds_map: dict, jcd: str) -> pd.DataFrame:
-    feat_df = build_features(race_boats, before_info, jcd)
-    X = feat_df[FEATURE_COLS]
-
-    models = model_bundle["models"]
-    p1_raw = models["top1"].predict_proba(X)[:, 1]
-    p2_raw = models["top2"].predict_proba(X)[:, 1]
-    p3_raw = models["top3"].predict_proba(X)[:, 1]
-
-    p1 = p1_raw / p1_raw.sum()
-    p2 = p2_raw / p2_raw.sum()
-    p3 = p3_raw / p3_raw.sum()
-
-    boats = [int(b) for b in feat_df["枠番"].tolist()]
-    prob_1 = dict(zip(boats, p1))
-    prob_2 = dict(zip(boats, p2))
-    prob_3 = dict(zip(boats, p3))
-
-    rows = []
-    for first in boats:
-        rem2 = [b for b in boats if b != first]
-        denom2 = sum(prob_2[b] for b in rem2)
-        if denom2 <= 0:
-            continue
-        for second in rem2:
-            p_sec_given_1st = prob_2[second] / denom2
-            rem3 = [b for b in rem2 if b != second]
-            denom3 = sum(prob_3[b] for b in rem3)
-            if denom3 <= 0:
-                continue
-            for third in rem3:
-                p_thd_given_12 = prob_3[third] / denom3
-                combo_prob = prob_1[first] * p_sec_given_1st * p_thd_given_12
-                combo_str = f"{first}-{second}-{third}"
-                odd = _round2(odds_map.get(combo_str, 0.0))
-                ev = _round2(combo_prob * odd) if odd > 0 else 0.00
-
-                rows.append({
-                    "買い目": combo_str,
-                    "AI的中確率(%)": _round2(combo_prob * 100),
-                    "直前オッズ": odd,
-                    "期待値(EV)": ev,
-                    "1着AI確率(%)": _round2(prob_1[first] * 100)
-                })
-
-    res_df = pd.DataFrame(rows)
-    return res_df.sort_values("期待値(EV)", ascending=False).reset_index(drop=True)
-
-st.title("競艇 3連単期待値AI（公式フォーメーション予想）")
+st.title("競艇 3連単期待値AI（公式予想）")
 
 model_bundle = load_model()
+if model_bundle == "OLD":
+    render_mascot("学習済みモデルが旧形式だよ！特徴量を作り直したので <code>python train.py</code> で再学習してね！")
+    st.stop()
 if model_bundle is None:
     render_mascot("まだ学習済みモデル（kyotei_lgb_model.pkl）が見つからないよ！先に <code>python train.py</code> を完了させてね！")
     st.stop()
@@ -763,13 +489,15 @@ with st.sidebar:
     st.markdown("<div style='text-align:center; font-weight:bold; color:#0284c7; margin-bottom:12px;'>AIちゃん</div>", unsafe_allow_html=True)
     st.header("公式AI基準ルール（固定）")
     st.markdown(f"""
-- **本線フォーメーション:** {OFFICIAL_CONFIG['main_pts_min']}〜{OFFICIAL_CONFIG['main_pts_max']}点（AI確率最重視・王道展開）
-- **狙い目フォーメーション:** {OFFICIAL_CONFIG['ana_pts_min']}〜{OFFICIAL_CONFIG['ana_pts_max']}点（別展開・妙味重視）
-- **狙い目採用基準:** 平均EV {OFFICIAL_CONFIG['ana_min_ev']:.2f}以上
-- **1点あたり投資額:** {OFFICIAL_CONFIG['bet_unit']}円
-- **公開タイミング:** 締切10分前以降に確定表示
+- **本線フォーメーション:** 通常 {BET_CONFIG['main_pts'][0]}〜{BET_CONFIG['main_pts'][1]}点（1着は上位2艇まで）
+- **本線が圧倒的なとき:** 本線を {BET_CONFIG['main_pts_strong'][0]}〜{BET_CONFIG['main_pts_strong'][1]}点に絞り、穴目は出さない
+- **圧倒的の基準:** 1着本命の確率 {BET_CONFIG['strong_win_prob']*100:.0f}%以上 かつ 本線の合成的中率 {BET_CONFIG['strong_cover']*100:.0f}%以上
+- **穴目フォーメーション:** {BET_CONFIG['ana_pts'][0]}〜{BET_CONFIG['ana_pts'][1]}点（本線と別の1着・期待値重視）
+- **全レース必ず予想を出します（見送りなし）**
+- **1点あたり投資額:** {BET_CONFIG['bet_unit']}円
+- **公開タイミング:** 締切10分前以降に表示
     """)
-    st.caption("※オッズ帯による足切りをなくし、王道展開（本線）と別展開（狙い目）の2軸で一貫判定します。")
+    st.caption("※AI確率はモデルの予測とオッズ（市場の見立て）を組み合わせて補正しています。")
 
     st.markdown("---")
     st.caption("【艇番カラー凡例】")
@@ -798,11 +526,11 @@ with tab1:
     with col3:
         rno = st.slider("レース番号 (R)", 1, 12, 12)
 
-    if st.button("公式フォーメーション予想を表示する", type="primary"):
+    if st.button("公式予想を表示する", type="primary"):
         existing_df = get_existing_prediction(hd, jcd, rno)
 
         if not existing_df.empty:
-            render_mascot("このレースの公式買い目だよ！本線と狙い目を分けて表示するね。")
+            render_mascot("このレースの公式買い目だよ！本線と穴目を分けて表示するね。")
             render_locked_saved_picks(existing_df)
         else:
             current_dt = now_jst()
@@ -831,39 +559,25 @@ with tab1:
                         odds = get_odds3t(hd, jcd, rno)
 
                         ev_df = predict_trifecta_ev(model_bundle, race["boats"], before, odds or {}, jcd)
-                        main_form, ana_form = generate_official_formations(ev_df)
+                        main_form, ana_form, is_strong = build_formations(ev_df, BET_CONFIG)
 
-                        if main_form:
-                            if ana_form:
-                                total_pts = main_form["count"] + ana_form["count"]
-                                render_mascot(
-                                    f"王道展開の本線 <b>{main_form['count']}点</b> ＋ 別展開の狙い目 <b>{ana_form['count']}点</b>（合計 {total_pts}点）だよ！"
-                                )
-                                col_m, col_a = st.columns(2)
-                                with col_m:
-                                    render_formation_panel("本線フォーメーション", main_form, ev_df, is_main=True)
-                                with col_a:
-                                    render_formation_panel("狙い目フォーメーション", ana_form, ev_df, is_main=False)
-                            else:
-                                render_mascot(
-                                    f"本線決着が濃厚！別展開に期待値基準を満たす買い目がないから<b>【本線 {main_form['count']}点のみ】</b>で勝負するよ！"
-                                )
-                                col_m, col_a = st.columns(2)
-                                with col_m:
-                                    render_formation_panel("本線フォーメーション", main_form, ev_df, is_main=True)
-                                with col_a:
-                                    st.markdown(
-                                        '<div class="form-box form-skip">'
-                                        '<div style="font-size:18px; font-weight:900; margin-bottom:8px;">狙い目フォーメーション 【見送り】</div>'
-                                        '<div style="font-size:14px;">別展開の買い目に期待値基準を満たす組み合わせがないため、無駄打ち防止のため狙い目は出しません。</div>'
-                                        '</div>',
-                                        unsafe_allow_html=True
-                                    )
-                        else:
+                        if not main_form:
                             st.warning("フォーメーションを算出できませんでした。")
-                except st.stop:
-                    raise
-                except Exception as e:
+                        else:
+                            if is_strong:
+                                render_mascot(f"本線が圧倒的！穴目は出さずに<b>【本線 {main_form['count']}点】</b>に絞って勝負するよ！")
+                            elif ana_form:
+                                render_mascot(
+                                    f"王道展開の本線 <b>{main_form['count']}点</b> ＋ 別展開の穴目 <b>{ana_form['count']}点</b>"
+                                    f"（合計 {main_form['count'] + ana_form['count']}点）だよ！"
+                                )
+                            else:
+                                render_mascot(f"別展開に妙味がないから<b>【本線 {main_form['count']}点】</b>で勝負するよ！")
+                            render_live_formations(main_form, ana_form)
+
+                        with st.expander("全120通りの確率・オッズ・期待値"):
+                            st.dataframe(ev_df, width="stretch", hide_index=True)
+                except Exception as e:  # st.stop() は BaseException 系なのでここでは捕まらない
                     st.error(f"エラー: {e}")
                     st.code(traceback.format_exc())
 

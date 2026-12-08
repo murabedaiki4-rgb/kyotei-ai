@@ -3,26 +3,63 @@ import re
 import time
 import struct
 import pickle
+import argparse
 from datetime import datetime, timedelta
 import requests
 import pandas as pd
 import numpy as np
-import lightgbm as lgb
 from scraper import JCD_MAP
 
 DATA_CSV = "race_history.csv"
+CACHE_DIR = "history_cache"          # 日別のパース結果キャッシュ（再ダウンロード不要にする）
 MODEL_PKL = "kyotei_lgb_model.pkl"
+MODEL_VERSION = 2                    # 旧モデル(v1)とは特徴量が違うので再学習が必要
 GRADE_MAP = {"A1": 4, "A2": 3, "B1": 2, "B2": 1}
 
-FEATURE_COLS = [
-    "枠番", "jcd", "級別数値", "全国勝率", "全国2連率", "当地勝率",
-    "モーター2連率", "平均ST", "展示タイム", "チルト", "展示進入", "展示ST",
-    "風速", "波高", "勝率_レース内差", "モーター_レース内差",
-    "展示タイム_レース内差", "展示タイム順位", "ST_レース内差", "進入変化"
+# ------------------------------------------------------------------
+# 特徴量
+#   【重要】学習データ（B/Kファイル）と予想時（公式サイト）の両方で
+#   「レース前に」同じ意味で取れる値だけを使う。
+#   - 旧版の 平均ST / 展示ST / ST_レース内差 は、学習時にKファイルの
+#     「本番のスタートタイミング」が入っていた（＝レース結果の一部）ため削除。
+#   - チルトは学習データに存在しない（常に0）ため削除。
+# ------------------------------------------------------------------
+BASE_COLS = [
+    "枠番", "展示進入", "jcd", "級別数値", "全国勝率", "全国2連率", "当地勝率",
+    "モーター2連率", "展示タイム", "風速", "波高",
+]
+FEATURE_COLS = BASE_COLS + [
+    "勝率_レース内差", "当地勝率_レース内差", "モーター_レース内差",
+    "展示タイム_レース内差", "展示タイム順位", "勝率順位", "進入変化",
 ]
 
+
+def add_race_features(df: pd.DataFrame, group_col: str | None = None) -> pd.DataFrame:
+    """レース内の相対特徴量を付与（学習・予測で完全に同じ処理を通す）"""
+    df = df.copy()
+    g = df.groupby(group_col, sort=False) if group_col else None
+
+    def _diff(col):
+        mean = g[col].transform("mean") if g is not None else df[col].mean()
+        return (df[col] - mean).astype(float)
+
+    def _rank(col, ascending):
+        if g is not None:
+            return g[col].rank(ascending=ascending, method="min").astype(float)
+        return df[col].rank(ascending=ascending, method="min").astype(float)
+
+    df["勝率_レース内差"] = _diff("全国勝率")
+    df["当地勝率_レース内差"] = _diff("当地勝率")
+    df["モーター_レース内差"] = _diff("モーター2連率")
+    df["展示タイム_レース内差"] = _diff("展示タイム")
+    df["展示タイム順位"] = _rank("展示タイム", True)
+    df["勝率順位"] = _rank("全国勝率", False)
+    df["進入変化"] = (df["展示進入"] - df["枠番"]).astype(float)
+    return df
+
+
 def build_features(df_boats: pd.DataFrame, before_info: dict, jcd: str) -> pd.DataFrame:
-    """1レース6艇分の特徴量DataFrameを生成（学習・予測共通）"""
+    """予想時：1レース分（最大6艇）の特徴量DataFrameを生成"""
     ex_df = pd.DataFrame.from_dict(before_info["ex_data"], orient="index").reset_index().rename(columns={"index": "枠番"})
     df = pd.merge(df_boats, ex_df, on="枠番", how="left")
 
@@ -31,35 +68,78 @@ def build_features(df_boats: pd.DataFrame, before_info: dict, jcd: str) -> pd.Da
     df["風速"] = pd.to_numeric(before_info.get("wind_speed", 2), errors="coerce")
     df["波高"] = pd.to_numeric(before_info.get("wave_height", 2), errors="coerce")
 
-    num_cols = [
-        "枠番", "全国勝率", "全国2連率", "当地勝率", "モーター2連率",
-        "平均ST", "展示タイム", "チルト", "展示進入", "展示ST", "風速", "波高"
-    ]
-    for col in num_cols:
+    for col in BASE_COLS:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce").astype(float)
         else:
             df[col] = np.nan
 
-    df["展示タイム"] = df["展示タイム"].fillna(df["展示タイム"].mean()).fillna(6.80).astype(float)
-    df["チルト"] = df["チルト"].fillna(0.0).astype(float)
-    df["展示ST"] = df["展示ST"].fillna(df["平均ST"]).fillna(0.17).astype(float)
-    df["展示進入"] = df["展示進入"].fillna(df["枠番"]).astype(float)
+    df["展示タイム"] = df["展示タイム"].fillna(df["展示タイム"].mean()).fillna(6.80)
+    df["展示進入"] = df["展示進入"].fillna(df["枠番"])
 
-    df["勝率_レース内差"] = (df["全国勝率"] - df["全国勝率"].mean()).astype(float)
-    df["モーター_レース内差"] = (df["モーター2連率"] - df["モーター2連率"].mean()).astype(float)
-    df["展示タイム_レース内差"] = (df["展示タイム"] - df["展示タイム"].mean()).astype(float)
-    df["展示タイム順位"] = df["展示タイム"].rank(ascending=True, method="min").astype(float)
-    df["ST_レース内差"] = (df["展示ST"] - df["展示ST"].mean()).astype(float)
-    df["進入変化"] = (df["展示進入"] - df["枠番"]).astype(float)
-
+    df = add_race_features(df)
     for col in FEATURE_COLS:
         df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0).astype(float)
-
     df["枠番"] = df["枠番"].astype(int)
     df["jcd"] = df["jcd"].astype(int)
-
     return df
+
+
+# ------------------------------------------------------------------
+# スコア → 3連単確率（Plackett-Luce / 温度付きハーヴィル）
+#   P(i-j-k) = softmax(a1*s)_i × softmax_{残り}(a2*s)_j × softmax_{残り}(a3*s)_k
+#   a1,a2,a3 は検証データの「実際の3連単結果」に対する対数尤度が最大になるよう学習。
+#   2着・3着は1着ほど実力通りに決まらないので、通常 a2,a3 < a1 になる。
+# ------------------------------------------------------------------
+def trifecta_probs_from_scores(boats: list, scores, temps) -> tuple[dict, dict]:
+    s = np.asarray(scores, dtype=float)
+    s = s - s.max()
+    a1, a2, a3 = temps
+    e1, e2, e3 = np.exp(a1 * s), np.exp(a2 * s), np.exp(a3 * s)
+    t1, t2, t3 = e1.sum(), e2.sum(), e3.sum()
+    n = len(boats)
+    probs = {}
+    for i in range(n):
+        p1 = e1[i] / t1
+        d2 = t2 - e2[i]
+        for j in range(n):
+            if j == i:
+                continue
+            p2 = e2[j] / d2
+            d3 = t3 - e3[i] - e3[j]
+            for k in range(n):
+                if k == i or k == j:
+                    continue
+                probs[f"{int(boats[i])}-{int(boats[j])}-{int(boats[k])}"] = p1 * p2 * e3[k] / d3
+    win = {int(b): float(e1[i] / t1) for i, b in enumerate(boats)}
+    return probs, win
+
+
+def _stage_loglik(a: float, S: np.ndarray, target: np.ndarray, mask: np.ndarray) -> float:
+    z = np.where(mask, a * S, -np.inf)
+    m = z.max(axis=1, keepdims=True)
+    lse = m[:, 0] + np.log(np.exp(z - m).sum(axis=1))
+    return float((a * S[np.arange(len(S)), target] - lse).sum())
+
+
+def fit_temperatures(S: np.ndarray, firsts: np.ndarray, seconds: np.ndarray, thirds: np.ndarray) -> tuple:
+    """各着順の温度を1次元探索で最尤推定（3段は独立に分解できる）"""
+    R, n = S.shape
+    rows = np.arange(R)
+    full = np.ones((R, n), dtype=bool)
+    m2 = full.copy(); m2[rows, firsts] = False
+    m3 = m2.copy(); m3[rows, seconds] = False
+
+    temps = []
+    for target, mask in [(firsts, full), (seconds, m2), (thirds, m3)]:
+        grid = np.exp(np.linspace(np.log(0.01), np.log(20.0), 120))
+        lls = [_stage_loglik(a, S, target, mask) for a in grid]
+        best = grid[int(np.argmax(lls))]
+        fine = np.linspace(best * 0.85, best * 1.15, 61)
+        lls = [_stage_loglik(a, S, target, mask) for a in fine]
+        temps.append(float(fine[int(np.argmax(lls))]))
+    return tuple(temps)
+
 
 def get_active_jcds(hd: str) -> list:
     """指定日に開催している競艇場コード一覧を取得（app.py用）"""
@@ -401,7 +481,7 @@ def download_lzh_text(url: str) -> str:
 
 
 def parse_b_file(text: str, hd: str) -> dict:
-    """番組表ファイル(Bファイル)から全場・全レースの選手級別・勝率・モーター2連率を漏れなく抽出"""
+    """番組表ファイル(Bファイル)から全場・全レースの選手級別・勝率・モーター2連率を抽出"""
     b_map = {}
     current_jcd = None
     current_rno = None
@@ -417,7 +497,7 @@ def parse_b_file(text: str, hd: str) -> dict:
             continue
 
         if "月" in norm_line and "日" in norm_line:
-            clean_line = norm_line.replace(" ", "").replace(" ", "")
+            clean_line = norm_line.replace(" ", "").replace("　", "")
             for name, code in jcd_rev.items():
                 if name in clean_line:
                     current_jcd = code
@@ -434,22 +514,26 @@ def parse_b_file(text: str, hd: str) -> dict:
         )
         if m and current_jcd and current_rno:
             boat_no = int(m.group(1))
-            grade = m.group(3)
-            nat_win = float(m.group(4))
-            nat_2ren = float(m.group(5))
-            loc_win = float(m.group(6))
-            mot_2ren = float(m.group(7))
             b_map[(hd, int(current_jcd), current_rno, boat_no)] = {
-                "級別数値": GRADE_MAP.get(grade, 2),
-                "全国勝率": nat_win,
-                "全国2連率": nat_2ren,
-                "当地勝率": loc_win,
-                "モーター2連率": mot_2ren,
+                "級別数値": GRADE_MAP.get(m.group(3), 2),
+                "全国勝率": float(m.group(4)),
+                "全国2連率": float(m.group(5)),
+                "当地勝率": float(m.group(6)),
+                "モーター2連率": float(m.group(7)),
             }
     return b_map
 
+
+def _parse_k_race_header(line: str) -> tuple[int, int]:
+    """Kファイルのレース見出し行から風速(m)・波高(cm)を取得。
+    旧版は最初の「数字+m」を拾っていたため、距離「H1800m」を風速と誤認していた。"""
+    ws = re.search(r"風[^\d]*?(\d+)\s*m", line)
+    wh = re.search(r"波[^\d]*?(\d+)\s*cm", line)
+    return (int(ws.group(1)) if ws else 0, int(wh.group(1)) if wh else 0)
+
+
 def parse_k_file(text: str, hd: str, b_map: dict) -> list:
-    """競走結果ファイル(Kファイル)と番組表(b_map)を結合して全場・全レースの学習データを生成"""
+    """競走結果ファイル(Kファイル)と番組表(b_map)を結合して学習データを生成"""
     rows = []
     current_jcd = None
     current_rno = None
@@ -466,7 +550,7 @@ def parse_k_file(text: str, hd: str, b_map: dict) -> list:
             continue
 
         if "［成績］" in line:
-            clean_head = line.split("［成績］")[0].replace(" ", "").replace(" ", "")
+            clean_head = line.split("［成績］")[0].replace(" ", "").replace("　", "")
             for name, code in jcd_rev.items():
                 if name in clean_head:
                     current_jcd = code
@@ -478,31 +562,24 @@ def parse_k_file(text: str, hd: str, b_map: dict) -> list:
                 rows.extend(_finalize_race(race_boats, hd, current_jcd, current_rno, wind_speed, wave_height, b_map))
             current_rno = int(r_match.group(1))
             race_boats = []
-            ws = re.search(r"(\d+)m", line)
-            wh = re.search(r"(\d+)cm", line)
-            wind_speed = int(ws.group(1)) if ws else 0
-            wave_height = int(wh.group(1)) if wh else 0
+            wind_speed, wave_height = _parse_k_race_header(line)
             continue
 
         m = re.match(
-            r"^\s*(0[1-6]|[A-Z0-9\u4e00-\u9fff]{1,2})\s+([1-6])\s+(\d{4})\s+.+?\s+\d+\s+\d+\s+(\d+\.\d{2})\s+([1-6])\s+(F?\d*\.\d{2})",
+            r"^\s*(0[1-6]|[A-Z0-9一-鿿]{1,2})\s+([1-6])\s+(\d{4})\s+.+?\s+\d+\s+\d+\s+(\d+\.\d{2})\s+([1-6])\s+(F?\d*\.\d{2})",
             line
         )
         if m and current_jcd and current_rno:
             rank_str = m.group(1)
-            rank = int(rank_str) if rank_str.startswith("0") else 6
-            boat_no = int(m.group(2))
-            reg_no = m.group(3)
-            ex_time = float(m.group(4))
-            course = int(m.group(5))
-            st_raw = m.group(6)
-            if st_raw.startswith("F"):
-                st = -float("0" + st_raw[1:]) if st_raw[1:].startswith(".") else -float(st_raw[1:])
-            else:
-                st = float("0" + st_raw) if st_raw.startswith(".") else float(st_raw)
+            rank = int(rank_str) if rank_str.startswith("0") else 6   # F/L/K/S/転/落 等は着外扱い
             race_boats.append({
-                "枠番": boat_no, "登録番号": reg_no, "着順": rank,
-                "展示タイム": ex_time, "展示進入": course, "展示ST": st
+                "枠番": int(m.group(2)),
+                "登録番号": m.group(3),
+                "着順": rank,
+                "展示タイム": float(m.group(4)),
+                # 注意: Kファイルの進入は「本番の進入コース」。展示進入とほぼ一致するので代用している。
+                "展示進入": int(m.group(5)),
+                # 本番のスタートタイミング(m.group(6))はレース結果そのものなので特徴量に使わない
             })
 
     if len(race_boats) == 6 and current_jcd and current_rno:
@@ -510,110 +587,249 @@ def parse_k_file(text: str, hd: str, b_map: dict) -> list:
 
     return rows
 
+
 def _finalize_race(boats: list, hd: str, jcd: str, rno: int, wind: int, wave: int, b_map: dict) -> list:
     df = pd.DataFrame(boats).sort_values("枠番").reset_index(drop=True)
     if len(df) != 6:
         return []
 
     jcd_int = int(jcd)
-    grades, nat_wins, nat_2rens, loc_wins, mot_2rens = [], [], [], [], []
-    matched_count = 0
-
-    for b in df["枠番"]:
-        info = b_map.get((hd, jcd_int, rno, int(b)))
-        if info:
-            matched_count += 1
-            grades.append(info["級別数値"])
-            nat_wins.append(info["全国勝率"])
-            nat_2rens.append(info["全国2連率"])
-            loc_wins.append(info["当地勝率"])
-            mot_2rens.append(info["モーター2連率"])
-        else:
-            grades.append(2)
-            nat_wins.append(5.5)
-            nat_2rens.append(35.0)
-            loc_wins.append(5.5)
-            mot_2rens.append(35.0)
-
-    if matched_count < 6:
+    infos = [b_map.get((hd, jcd_int, rno, int(b))) for b in df["枠番"]]
+    if any(info is None for info in infos):
         return []
 
+    for key in ["級別数値", "全国勝率", "全国2連率", "当地勝率", "モーター2連率"]:
+        df[key] = [info[key] for info in infos]
     df["hd"] = hd
     df["jcd"] = jcd_int
     df["rno"] = rno
-    df["級別数値"] = grades
-    df["全国勝率"] = nat_wins
-    df["全国2連率"] = nat_2rens
-    df["当地勝率"] = loc_wins
-    df["モーター2連率"] = mot_2rens
-    df["平均ST"] = df["展示ST"]
-    df["チルト"] = 0.0
     df["風速"] = wind
     df["波高"] = wave
-
-    df["勝率_レース内差"] = df["全国勝率"] - df["全国勝率"].mean()
-    df["モーター_レース内差"] = df["モーター2連率"] - df["モーター2連率"].mean()
-    df["展示タイム_レース内差"] = df["展示タイム"] - df["展示タイム"].mean()
-    df["展示タイム順位"] = df["展示タイム"].rank(ascending=True, method="min")
-    df["ST_レース内差"] = df["展示ST"] - df["展示ST"].mean()
-    df["進入変化"] = df["展示進入"] - df["枠番"]
     return df.to_dict("records")
 
-def collect_bulk_history(days_back: int = 30):
-    """公式Kファイル（結果）とBファイル（番組表）を同時取得・結合して学習データを構築"""
-    all_rows = []
+
+def load_day(dt: datetime) -> pd.DataFrame:
+    """1日分の学習データを取得（history_cache/ にキャッシュ）"""
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    hd = dt.strftime("%Y%m%d")
+    cache_path = os.path.join(CACHE_DIR, f"{hd}.csv")
+    if os.path.exists(cache_path):
+        return pd.read_csv(cache_path, dtype={"hd": str, "登録番号": str})
+
+    ym = dt.strftime("%Y%m")
+    ymd_short = dt.strftime("%y%m%d")
+    url_k = f"https://www1.mbrace.or.jp/od2/K/{ym}/k{ymd_short}.lzh"
+    url_b = f"https://www1.mbrace.or.jp/od2/B/{ym}/b{ymd_short}.lzh"
+    time.sleep(0.3)
+    txt_b = download_lzh_text(url_b)
+    txt_k = download_lzh_text(url_k)
+    if not (txt_b and txt_k):
+        return pd.DataFrame()
+    rows = parse_k_file(txt_k, hd, parse_b_file(txt_b, hd))
+    day_df = pd.DataFrame(rows)
+    if not day_df.empty:
+        day_df.to_csv(cache_path, index=False, encoding="utf-8-sig")
+    return day_df
+
+
+def collect_bulk_history(days_back: int = 365):
+    """公式Kファイル（結果）とBファイル（番組表）から学習データを構築"""
+    frames = []
     today = datetime.now()
     for d in range(1, days_back + 1):
         dt = today - timedelta(days=d)
-        ym = dt.strftime("%Y%m")
-        ymd_short = dt.strftime("%y%m%d")
-        hd = dt.strftime("%Y%m%d")
-        url_k = f"https://www1.mbrace.or.jp/od2/K/{ym}/k{ymd_short}.lzh"
-        url_b = f"https://www1.mbrace.or.jp/od2/B/{ym}/b{ymd_short}.lzh"
         try:
-            time.sleep(0.3)
-            txt_b = download_lzh_text(url_b)
-            txt_k = download_lzh_text(url_k)
-            if txt_b and txt_k:
-                b_map = parse_b_file(txt_b, hd)
-                rows = parse_k_file(txt_k, hd, b_map)
-                all_rows.extend(rows)
-                print(f"{hd}: {len(rows)//6} レース結合完了（選手データ {len(b_map)//6} R分）")
+            day_df = load_day(dt)
+            if not day_df.empty:
+                frames.append(day_df)
+                print(f"{dt:%Y%m%d}: {len(day_df)//6} レース")
         except Exception as e:
-            print(f"{hd}: スキップ ({e})")
+            print(f"{dt:%Y%m%d}: スキップ ({e})")
 
-    if all_rows:
-        df = pd.DataFrame(all_rows)
+    if frames:
+        df = pd.concat(frames, ignore_index=True)
         df.to_csv(DATA_CSV, index=False, encoding="utf-8-sig")
-        print(f"\n合計 {len(df)//6} レース（選手勝率・モーター結合済）を {DATA_CSV} に保存しました！")
+        print(f"\n合計 {len(df)//6} レースを {DATA_CSV} に保存しました")
+        # 風速が距離を拾っていないか確認（旧版のバグ再発チェック）
+        if df["風速"].max() > 30:
+            print("⚠️ 風速に30m超の値があります。Kファイルのパースを確認してください。")
 
-def train_model():
+
+def _prepare_training_frame(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df["hd"] = df["hd"].astype(str)
+    df["jcd"] = df["jcd"].astype(int)
+    df["race_id"] = df["hd"] + "_" + df["jcd"].astype(str).str.zfill(2) + "_" + df["rno"].astype(int).astype(str).str.zfill(2)
+    df = df.sort_values(["hd", "jcd", "rno", "枠番"]).reset_index(drop=True)
+    df = df[df.groupby("race_id")["枠番"].transform("count") == 6].reset_index(drop=True)
+    df = add_race_features(df, "race_id")
+    for col in FEATURE_COLS:
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0).astype(float)
+    df["jcd"] = df["jcd"].astype(int)
+    df["label"] = df["着順"].map({1: 3, 2: 2, 3: 1}).fillna(0).astype(int)
+    return df
+
+
+def _race_matrices(part: pd.DataFrame, scores: np.ndarray):
+    """6艇×レースの行列に変換し、1-2-3着が揃っているレースだけ返す"""
+    S = scores.reshape(-1, 6)
+    ranks = part["着順"].to_numpy().reshape(-1, 6)
+    ok = ((ranks == 1).sum(1) == 1) & ((ranks == 2).sum(1) == 1) & ((ranks == 3).sum(1) == 1)
+    ranks = ranks[ok]
+    return S[ok], (ranks == 1).argmax(1), (ranks == 2).argmax(1), (ranks == 3).argmax(1)
+
+
+def evaluate(S, f, s, t, temps) -> dict:
+    R = len(S)
+    rows = np.arange(R)
+    ll = 0.0
+    full = np.ones_like(S, dtype=bool)
+    m2 = full.copy(); m2[rows, f] = False
+    m3 = m2.copy(); m3[rows, s] = False
+    for a, target, mask in zip(temps, [f, s, t], [full, m2, m3]):
+        ll += _stage_loglik(a, S, target, mask)
+    top1_hit, top10_hit = 0, 0
+    for r in range(R):
+        probs, _ = trifecta_probs_from_scores(list(range(6)), S[r], temps)
+        ranked = sorted(probs.items(), key=lambda kv: -kv[1])
+        actual = f"{f[r]}-{s[r]}-{t[r]}"
+        top1_hit += ranked[0][0] == actual
+        top10_hit += actual in {c for c, _ in ranked[:10]}
+    return {
+        "races": int(R),
+        "1着的中率": float((S.argmax(1) == f).mean()),
+        "1号艇1着率(参考)": float((f == 0).mean()),
+        "3連単logloss": float(-ll / R),
+        "3連単logloss(ランダム)": float(np.log(120)),
+        "3連単1点目的中率": top1_hit / R,
+        "3連単上位10点カバー率": top10_hit / R,
+    }
+
+
+def _top3_targets(part: pd.DataFrame):
+    ranks = part["着順"].to_numpy().reshape(-1, 6)
+    return (ranks == 1).argmax(1), (ranks == 2).argmax(1), (ranks == 3).argmax(1)
+
+
+def pl_top3_objective(preds: np.ndarray, targets) -> tuple:
+    """1着→2着→3着の順に選ばれる確率（Plackett-Luce）の対数尤度を直接最大化する勾配。
+    予想時に使う3連単確率と同じ式をそのまま学習する。"""
+    S = preds.reshape(-1, 6)
+    R = len(S)
+    rows = np.arange(R)
+    grad = np.zeros_like(S)
+    hess = np.zeros_like(S)
+    mask = np.ones_like(S, dtype=bool)
+    for tgt in targets:
+        z = np.where(mask, S, -np.inf)
+        z = z - z.max(axis=1, keepdims=True)
+        e = np.where(mask, np.exp(z), 0.0)
+        p = e / e.sum(axis=1, keepdims=True)
+        grad += p
+        grad[rows, tgt] -= 1.0
+        hess += p * (1.0 - p)
+        mask[rows, tgt] = False
+    return grad.ravel(), np.maximum(hess.ravel(), 1e-6)
+
+
+def pl_top3_logloss(preds: np.ndarray, targets) -> float:
+    S = preds.reshape(-1, 6)
+    R = len(S)
+    rows = np.arange(R)
+    mask = np.ones_like(S, dtype=bool)
+    ll = 0.0
+    for tgt in targets:
+        ll += _stage_loglik(1.0, S, tgt, mask)
+        mask = mask.copy(); mask[rows, tgt] = False
+    return -ll / R
+
+
+def train_model(val_ratio: float = 0.15):
+    import lightgbm as lgb
+
     if not os.path.exists(DATA_CSV):
         print("学習データがありません。")
         return
 
-    df = pd.read_csv(DATA_CSV)
-    df["jcd"] = df["jcd"].astype(int)
-    print(f"学習データ読み込み: 全 {len(df)//6} レース分")
+    raw = pd.read_csv(DATA_CSV, dtype={"hd": str, "登録番号": str})
+    if "ST_レース内差" in raw.columns or raw["風速"].max() > 30:
+        print("⚠️ 旧形式の race_history.csv です。--days を指定してデータを取り直してください。")
+        return
+    df = _prepare_training_frame(raw)
+    # 1・2・3着が揃っているレースだけ使う（F・欠場などで欠けたレースを除く）
+    r = df["着順"].to_numpy().reshape(-1, 6)
+    ok = ((r == 1).sum(1) == 1) & ((r == 2).sum(1) == 1) & ((r == 3).sum(1) == 1)
+    df = df[np.repeat(ok, 6)].reset_index(drop=True)
 
-    X = df[FEATURE_COLS]
-    models = {}
-    for target_rank in [1, 2, 3]:
-        y = (df["着順"] <= target_rank).astype(int)
-        model = lgb.LGBMClassifier(
-            n_estimators=300,
-            learning_rate=0.05,
-            num_leaves=31,
-            random_state=42,
-            verbose=-1
-        )
-        model.fit(X, y)
-        models[f"top{target_rank}"] = model
+    days = sorted(df["hd"].unique())
+    n_val = max(1, int(len(days) * val_ratio))
+    val_days = set(days[-n_val:])
+    tr = df[~df["hd"].isin(val_days)].reset_index(drop=True)
+    va = df[df["hd"].isin(val_days)].reset_index(drop=True)
+    print(f"学習: {len(tr)//6} レース（{days[0]}〜） / 検証: {len(va)//6} レース（直近{n_val}日）")
 
-    with open(MODEL_PKL, "wb") as f:
-        pickle.dump({"models": models, "features": FEATURE_COLS}, f)
-    print(f"AIモデルの再学習が完了し、{MODEL_PKL} に保存しました！")
+    tr_t, va_t = _top3_targets(tr), _top3_targets(va)
+    dtr = lgb.Dataset(tr[FEATURE_COLS], label=tr["label"], categorical_feature=["jcd"], free_raw_data=False)
+    dva = lgb.Dataset(va[FEATURE_COLS], label=va["label"], categorical_feature=["jcd"], reference=dtr, free_raw_data=False)
+
+    def fobj(preds, data):
+        return pl_top3_objective(preds, tr_t if data is dtr else va_t)
+
+    def feval(preds, data):
+        t = tr_t if data is dtr else va_t
+        return "pl_top3_logloss", pl_top3_logloss(preds, t), False
+
+    params = {
+        "objective": fobj,
+        "learning_rate": 0.03,
+        "num_leaves": 15,
+        "min_data_in_leaf": 200,
+        "feature_fraction": 0.8,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "lambda_l2": 1.0,
+        "seed": 42,
+        "verbose": -1,
+        "metric": "None",
+    }
+    booster = lgb.train(
+        params, dtr, num_boost_round=3000,
+        valid_sets=[dva], valid_names=["valid"], feval=feval,
+        callbacks=[lgb.early_stopping(150, verbose=False), lgb.log_evaluation(100)],
+    )
+    print(f"best_iteration: {booster.best_iteration}")
+
+    S, f, s, t = _race_matrices(va, booster.predict(va[FEATURE_COLS], num_iteration=booster.best_iteration))
+    temps = fit_temperatures(S, f, s, t)
+    metrics = evaluate(S, f, s, t, temps)
+    print(f"温度パラメータ (1着, 2着, 3着): {tuple(round(x, 3) for x in temps)}")
+    print("=== 検証データでの成績（学習に使っていない直近期間） ===")
+    for k, v in metrics.items():
+        print(f"  {k}: {v:.4f}" if isinstance(v, float) else f"  {k}: {v}")
+
+    imp = pd.Series(booster.feature_importance(importance_type="gain"), index=FEATURE_COLS).sort_values(ascending=False)
+    print("=== 特徴量重要度（gain） ===")
+    print((imp / imp.sum() * 100).round(1).to_string())
+
+    bundle = {
+        "version": MODEL_VERSION,
+        # 最良の本数までの木だけを残したモデル（読み込み側は普通に predict(X) するだけでよい）
+        "model": lgb.Booster(model_str=booster.model_to_string(num_iteration=booster.best_iteration)),
+        "features": FEATURE_COLS,
+        "temps": temps,
+        "val_metrics": metrics,
+        "trained_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+    with open(MODEL_PKL, "wb") as fp:
+        pickle.dump(bundle, fp)
+    print(f"AIモデルを {MODEL_PKL} に保存しました")
+
 
 if __name__ == "__main__":
-    collect_bulk_history(days_back=30)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--days", type=int, default=365, help="学習に使う過去日数（初回は時間がかかりますが2回目以降はキャッシュ）")
+    parser.add_argument("--skip-download", action="store_true", help="race_history.csv をそのまま使って学習だけ行う")
+    args = parser.parse_args()
+    if not args.skip_download:
+        collect_bulk_history(days_back=args.days)
     train_model()
