@@ -1,4 +1,7 @@
-﻿service_account.json
+service_account.json
 __pycache__/
 history_cache/
 backup_20261208/
+bot_logs/
+auto_bot.lock
+race_history.csv

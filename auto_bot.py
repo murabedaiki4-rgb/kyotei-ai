@@ -1,4 +1,6 @@
+import os
 import re
+import sys
 import traceback
 import time
 import pickle
@@ -18,6 +20,51 @@ from logger import (
 
 JST = ZoneInfo("Asia/Tokyo")
 MODEL_PATH = "kyotei_lgb_model.pkl"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOCK_PATH = "auto_bot.lock"   # 二重起動防止用
+LOG_DIR = "bot_logs"          # 動作記録（日付ごと）
+LOCK_STALE_SEC = 600          # 10分以上残っているロックは異常終了の残骸とみなす
+
+
+class _Tee:
+    """画面とログファイルの両方に出力する"""
+    def __init__(self, *streams):
+        self.streams = [s for s in streams if s is not None]
+
+    def write(self, data):
+        for s in self.streams:
+            try:
+                s.write(data)
+                s.flush()
+            except Exception:
+                pass
+
+    def flush(self):
+        for s in self.streams:
+            try:
+                s.flush()
+            except Exception:
+                pass
+
+
+def _acquire_lock() -> bool:
+    try:
+        fd = os.open(LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        return True
+    except FileExistsError:
+        if time.time() - os.path.getmtime(LOCK_PATH) > LOCK_STALE_SEC:
+            os.remove(LOCK_PATH)
+            return _acquire_lock()
+        return False
+
+
+def _release_lock():
+    try:
+        os.remove(LOCK_PATH)
+    except OSError:
+        pass
 
 def get_venue_deadlines(hd: str, jcd: str) -> dict[int, str]:
     """指定場の1R〜12Rの締切予定時刻(HH:MM)を取得（出走表＋スケジュールフォールバック）"""
@@ -50,10 +97,10 @@ def get_venue_deadlines(hd: str, jcd: str) -> dict[int, str]:
 
     return deadlines
 
-def run_auto_bot(max_diff_min: float = 15.0, min_diff_min: float = 1.0, force_test: bool = False):
+def run_auto_bot(max_diff_min: float = 6.0, min_diff_min: float = 1.0, force_test: bool = False):
     """締切 min_diff_min〜max_diff_min 分前のレースを予想・記録する。
-    GitHub Actions の定期実行は5分おき設定でも遅れることが多いので、
-    全レース漏れなく予想するために15分前から対象にしている。"""
+    タスクスケジューラで1分おきに起動する前提。オッズは締切直前まで大きく動くので、
+    できるだけ締切に近いオッズで判断するため6分前から対象にしている。"""
     now = datetime.now(JST)
     hd = now.strftime("%Y%m%d")
     print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')} JST] 自動監視Bot起動 (hd={hd})")
@@ -90,7 +137,7 @@ def run_auto_bot(max_diff_min: float = 15.0, min_diff_min: float = 1.0, force_te
             diff_min = (dl_dt - now).total_seconds() / 60.0
 
             if not force_test:
-                # 締切15分前〜締切1分前までを対象にする
+                # 締切6分前〜締切1分前までを対象にする
                 if not (min_diff_min <= diff_min <= max_diff_min):
                     continue
 
@@ -146,4 +193,19 @@ def run_auto_bot(max_diff_min: float = 15.0, min_diff_min: float = 1.0, force_te
     print(f"完了: 新規記録 {recorded_races} レース")
 
 if __name__ == "__main__":
-    run_auto_bot()
+    os.chdir(BASE_DIR)
+    os.makedirs(LOG_DIR, exist_ok=True)
+    _log_f = open(os.path.join(LOG_DIR, f"bot_{datetime.now(JST):%Y%m%d}.log"), "a", encoding="utf-8")
+    sys.stdout = sys.stderr = _Tee(sys.__stdout__, _log_f)
+
+    if not _acquire_lock():
+        print(f"[{datetime.now(JST):%H:%M:%S}] 前回の処理がまだ実行中のためスキップ")
+        sys.exit(0)
+    try:
+        run_auto_bot()
+    except Exception:
+        print("❌ Botが異常終了しました")
+        traceback.print_exc()
+    finally:
+        _release_lock()
+        _log_f.close()
