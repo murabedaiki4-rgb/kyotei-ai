@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import sys
 import traceback
 import time
@@ -23,6 +24,7 @@ MODEL_PATH = "kyotei_lgb_model.pkl"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOCK_PATH = "auto_bot.lock"   # 二重起動防止用
 LOG_DIR = "bot_logs"          # 動作記録（日付ごと）
+SCHED_DIR = "schedule_cache"  # 番組表（締切時刻）を1日1回だけ取得して保存
 LOCK_STALE_SEC = 600          # 10分以上残っているロックは異常終了の残骸とみなす
 
 
@@ -66,8 +68,29 @@ def _release_lock():
     except OSError:
         pass
 
+def load_schedule(hd: str) -> dict[str, dict[int, str]]:
+    """その日の全場の締切時刻 {jcd: {R: "HH:MM"}}。
+    番組表ファイルの展開は遅いので、1日1回だけ取得してファイルに保存する。"""
+    path = os.path.join(SCHED_DIR, f"{hd}.json")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            return {j: {int(r): t for r, t in d.items()} for j, d in json.load(f).items()}
+    sched: dict[str, dict[int, str]] = {}
+    for item in get_daily_schedule_fast(hd):
+        j = str(item.get("jcd", "")).zfill(2)
+        r = int(item.get("R", 0))
+        t = str(item.get("締切時刻", "")).strip()
+        if 1 <= r <= 12 and re.match(r"^[0-2]?\d:[0-5]\d$", t):
+            sched.setdefault(j, {})[r] = t.zfill(5)
+    if sched:
+        os.makedirs(SCHED_DIR, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(sched, f, ensure_ascii=False)
+    return sched
+
+
 def get_venue_deadlines(hd: str, jcd: str) -> dict[int, str]:
-    """指定場の1R〜12Rの締切予定時刻(HH:MM)を取得（出走表＋スケジュールフォールバック）"""
+    """番組表に無かった場だけ、出走表ページから締切時刻を取る（予備）"""
     jcd_pad = str(jcd).zfill(2)
     url = f"https://www.boatrace.jp/owpc/pc/race/racelist?rno=1&jcd={jcd_pad}&hd={hd}"
     deadlines: dict[int, str] = {}
@@ -83,24 +106,12 @@ def get_venue_deadlines(hd: str, jcd: str) -> dict[int, str]:
                     break
     except Exception:
         pass
-
-    try:
-        sched = get_daily_schedule_fast(hd)
-        for item in sched:
-            if str(item.get("jcd", "")).zfill(2) == jcd_pad:
-                r_num = int(item.get("R", 0))
-                dl_val = str(item.get("締切時刻", "")).strip()
-                if 1 <= r_num <= 12 and re.match(r"^[0-2]?\d:[0-5]\d$", dl_val):
-                    deadlines[r_num] = dl_val.zfill(5)
-    except Exception:
-        pass
-
     return deadlines
 
-def run_auto_bot(max_diff_min: float = 6.0, min_diff_min: float = 1.0, force_test: bool = False):
+def run_auto_bot(max_diff_min: float = 13.0, min_diff_min: float = 1.0, force_test: bool = False):
     """締切 min_diff_min〜max_diff_min 分前のレースを予想・記録する。
-    タスクスケジューラで1分おきに起動する前提。オッズは締切直前まで大きく動くので、
-    できるだけ締切に近いオッズで判断するため6分前から対象にしている。"""
+    タスクスケジューラで1分おきに起動する前提。利用者が自分の予想の参考にできるよう、
+    締切12〜13分前に確定させる（失敗しても次の起動でやり直し、最悪でも締切1分前までには出す）。"""
     now = datetime.now(JST)
     hd = now.strftime("%Y%m%d")
     print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')} JST] 自動監視Bot起動 (hd={hd})")
@@ -115,7 +126,8 @@ def run_auto_bot(max_diff_min: float = 6.0, min_diff_min: float = 1.0, force_tes
         model_bundle = pickle.load(f)
     check_model_bundle(model_bundle)
 
-    active_jcds = get_today_active_venues(hd)
+    schedule = load_schedule(hd)
+    active_jcds = sorted(schedule.keys()) or get_today_active_venues(hd)
     print(f"  -> 本日開催場 ({len(active_jcds)}場): {[JCD_MAP.get(j, j) for j in active_jcds]}")
 
     recorded_races = 0
@@ -123,7 +135,7 @@ def run_auto_bot(max_diff_min: float = 6.0, min_diff_min: float = 1.0, force_tes
     for jcd in active_jcds:
         jcd_pad = str(jcd).zfill(2)
         venue_name = JCD_MAP.get(jcd_pad, jcd_pad)
-        deadlines = get_venue_deadlines(hd, jcd_pad)
+        deadlines = schedule.get(jcd_pad) or get_venue_deadlines(hd, jcd_pad)
         if not deadlines:
             continue
 
@@ -133,11 +145,12 @@ def run_auto_bot(max_diff_min: float = 6.0, min_diff_min: float = 1.0, force_tes
                 continue
 
             hh, mm = map(int, dl_str.split(":"))
-            dl_dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-            diff_min = (dl_dt - now).total_seconds() / 60.0
+            now_i = datetime.now(JST)  # 処理中に時間が進むので毎回測り直す
+            dl_dt = now_i.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            diff_min = (dl_dt - now_i).total_seconds() / 60.0
 
             if not force_test:
-                # 締切6分前〜締切1分前までを対象にする
+                # 締切13分前〜締切1分前までを対象にする（通常は13〜12分前に確定）
                 if not (min_diff_min <= diff_min <= max_diff_min):
                     continue
 

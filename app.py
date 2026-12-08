@@ -578,7 +578,7 @@ with st.sidebar:
 - **穴目フォーメーション:** {BET_CONFIG['ana_pts'][0]}〜{BET_CONFIG['ana_pts'][1]}点（本線と別の1着・期待値重視）
 - **全レース必ず予想を出します（見送りなし）**
 - **1点あたり投資額:** {BET_CONFIG['bet_unit']}円
-- **公開タイミング:** 締切6分前ごろ
+- **公開タイミング:** 締切12分前ごろ
     """)
     st.caption("※AI確率はモデルの予測とオッズ（市場の見立て）を組み合わせて補正しています。")
 
@@ -597,7 +597,7 @@ tab1, tab2, tab3, tab4, tab5 = st.tabs([
 
 # --- タブ1：レース買い目確認（記録シートを読むだけ。選び直すと即表示） ---
 with tab1:
-    render_mascot("締切6分前ごろに確定した公式予想を表示するよ！場とレースを選ぶだけで切り替わるよ。")
+    render_mascot("締切12分前ごろに確定した公式予想を表示するよ！場とレースを選ぶだけで切り替わるよ。")
 
     col1, col2, col3 = st.columns(3)
     with col1:
@@ -618,7 +618,7 @@ with tab1:
         render_mascot(f"{selected_jcd.split(':')[1]} {rno}R{dl_txt} の公式買い目だよ！")
         render_locked_saved_picks(existing_df)
     elif deadline_dt is not None and now_jst() < deadline_dt:
-        st.info(f"予想を作成中です{dl_txt}。締切6分前ごろに公開されます。公開後は左の「最新の記録に更新」を押すと表示されます。")
+        st.info(f"予想を作成中です{dl_txt}。締切12分前ごろに公開されます。公開後は左の「最新の記録に更新」を押すと表示されます。")
     else:
         st.warning(f"このレース{dl_txt}の予想記録はありません（Botが動いていなかった可能性があります）。")
 
