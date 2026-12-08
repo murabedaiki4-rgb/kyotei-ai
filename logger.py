@@ -12,7 +12,10 @@ from scraper import JCD_MAP, fetch_soup
 JST = ZoneInfo("Asia/Tokyo")
 SPREADSHEET_ID = "1bZyjRSr95vJcJKuJsfJRMaT1C0aEUKhT2JurhN7oPio"
 WORKSHEET_NAME = "logs"
+RESULTS_SHEET = "results"        # 全レースの確定結果（3連単・払戻）。タブ4用
 LOCAL_KEY_PATH = "service_account.json"
+RESULT_COLUMNS = ["hd", "jcd", "競艇場", "rno", "3連単", "払戻金", "記録日時"]
+_WS_CACHE: dict = {}
 
 COLUMNS = [
     "記録日時", "hd", "jcd", "競艇場", "rno",
@@ -53,8 +56,10 @@ def _to_int(val, default: int = 0) -> int:
     except Exception:
         return int(default)
 
-def _get_worksheet():
-    """ローカルのJSONキー、環境変数、またはStreamlit Secretsから認証してシートを取得"""
+def _get_client():
+    """ローカルのJSONキー、環境変数、またはStreamlit Secretsから認証（1プロセスで1回だけ）"""
+    if "client" in _WS_CACHE:
+        return _WS_CACHE["client"]
     creds = None
     if os.path.exists(LOCAL_KEY_PATH):
         creds = Credentials.from_service_account_file(LOCAL_KEY_PATH, scopes=SCOPES)
@@ -74,14 +79,20 @@ def _get_worksheet():
         raise FileNotFoundError(
             "認証情報が見つかりません。ローカル実行時はフォルダ内に 'service_account.json' を配置してください。"
         )
+    _WS_CACHE["client"] = gspread.authorize(creds)
+    return _WS_CACHE["client"]
 
-    client = gspread.authorize(creds)
-    sh = client.open_by_key(SPREADSHEET_ID)
+
+def _get_worksheet(name: str = WORKSHEET_NAME, columns: list = COLUMNS):
+    if name in _WS_CACHE:
+        return _WS_CACHE[name]
+    sh = _get_client().open_by_key(SPREADSHEET_ID)
     try:
-        ws = sh.worksheet(WORKSHEET_NAME)
+        ws = sh.worksheet(name)
     except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title=WORKSHEET_NAME, rows=2000, cols=len(COLUMNS))
-        ws.append_row(COLUMNS, value_input_option="RAW")
+        ws = sh.add_worksheet(title=name, rows=2000, cols=len(columns))
+        ws.append_row(columns, value_input_option="RAW")
+    _WS_CACHE[name] = ws
     return ws
 
 def _read_all_df(ws=None) -> pd.DataFrame:
@@ -101,6 +112,7 @@ def _read_all_df(ws=None) -> pd.DataFrame:
         normalized_rows.append(padded[:len(header)])
 
     df = pd.DataFrame(normalized_rows, columns=header)
+    sheet_header = header
     for col in COLUMNS:
         if col not in df.columns:
             df[col] = ""
@@ -121,7 +133,36 @@ def _read_all_df(ws=None) -> pd.DataFrame:
     df["払戻金"] = df["払戻金"].apply(lambda x: _to_int(x, 0))
     df["確定済"] = df["確定済"].astype(str).str.strip().str.upper().isin(["TRUE", "1", "YES"])
     df["的中"] = df["的中"].astype(str).str.strip().str.upper().isin(["TRUE", "1", "YES"])
+    df.attrs["sheet_header"] = sheet_header
     return df
+
+
+def read_logs() -> pd.DataFrame:
+    """記録シート全体を読み込む（アプリ側でキャッシュして使う）"""
+    return _read_all_df()
+
+
+def read_results() -> pd.DataFrame:
+    ws = _get_worksheet(RESULTS_SHEET, RESULT_COLUMNS)
+    records = ws.get_all_values()
+    if len(records) <= 1:
+        return pd.DataFrame(columns=RESULT_COLUMNS)
+    df = pd.DataFrame([r[:len(RESULT_COLUMNS)] + [""] * max(0, len(RESULT_COLUMNS) - len(r)) for r in records[1:]],
+                      columns=RESULT_COLUMNS)
+    df["hd"] = df["hd"].astype(str).str.strip()
+    df["jcd"] = df["jcd"].astype(str).str.strip().str.zfill(2)
+    df["rno"] = df["rno"].apply(lambda x: _to_int(x, 0))
+    df["払戻金"] = df["払戻金"].apply(lambda x: _to_int(x, 0))
+    return df.drop_duplicates(["hd", "jcd", "rno"], keep="last").reset_index(drop=True)
+
+
+def _col_letter(idx0: int) -> str:
+    s = ""
+    n = idx0 + 1
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
 
 def _write_all_df(ws, df: pd.DataFrame):
     ws.clear()
@@ -203,9 +244,9 @@ def get_race_result(hd: str, jcd: str, rno: int) -> dict:
     except Exception:
         return {"finished": False}
 
-def get_existing_prediction(hd: str, jcd: str, rno: int) -> pd.DataFrame:
-    ws = _get_worksheet()
-    df = _read_all_df(ws)
+def get_existing_prediction(hd: str, jcd: str, rno: int, df: pd.DataFrame | None = None) -> pd.DataFrame:
+    if df is None:
+        df = _read_all_df(_get_worksheet())
     if df.empty:
         return pd.DataFrame(columns=COLUMNS)
     jcd_pad = str(jcd).zfill(2)
@@ -261,6 +302,9 @@ def save_predictions(
     return True
 
 def settle_results() -> int:
+    """未確定レースの結果を取得して照合する。
+    旧版はシート全体を消して書き直していた（途中で失敗すると記録が消える危険があった）。
+    変わった行の4列（確定済・着順結果・的中・払戻金）だけを更新する。"""
     ws = _get_worksheet()
     df = _read_all_df(ws)
     if df.empty:
@@ -270,7 +314,11 @@ def settle_results() -> int:
     if unsettled.empty:
         return 0
 
-    targets = unsettled[["hd", "jcd", "rno"]].drop_duplicates()
+    header = df.attrs.get("sheet_header", COLUMNS)
+    col_idx = {c: header.index(c) for c in ["確定済", "着順結果", "的中", "払戻金"] if c in header}
+    targets = unsettled[["hd", "jcd", "競艇場", "rno"]].drop_duplicates(["hd", "jcd", "rno"])
+    updates, result_rows = [], []
+    now_str = datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S")
     updated_races = 0
 
     for _, t in targets.iterrows():
@@ -281,20 +329,25 @@ def settle_results() -> int:
 
         win_combo = res["combo"]
         payout_per_100 = _to_int(res["payout"], 0)
+        result_rows.append([hd, jcd, JCD_MAP.get(jcd, jcd), rno, win_combo, payout_per_100, now_str])
 
-        mask = (df["hd"] == hd) & (df["jcd"] == jcd) & (df["rno"] == rno)
-        df.loc[mask, "確定済"] = True
-        df.loc[mask, "着順結果"] = win_combo
-
-        hit_mask = mask & (df["買い目"] == win_combo)
-        df.loc[hit_mask, "的中"] = True
-        df.loc[hit_mask, "払戻金"] = (df.loc[hit_mask, "投資額"] // 100 * payout_per_100).astype(int)
+        mask = (df["hd"] == hd) & (df["jcd"] == jcd) & (df["rno"] == rno) & (~df["確定済"])
+        for i in df.index[mask]:
+            hit = df.at[i, "買い目"] == win_combo
+            pay = int(df.at[i, "投資額"] // 100 * payout_per_100) if hit else 0
+            row_no = i + 2
+            vals = {"確定済": "TRUE", "着順結果": win_combo, "的中": "TRUE" if hit else "FALSE", "払戻金": pay}
+            for c, v in vals.items():
+                if c in col_idx:
+                    updates.append({"range": f"{_col_letter(col_idx[c])}{row_no}", "values": [[v]]})
         updated_races += 1
 
-    if updated_races > 0:
-        _write_all_df(ws, df)
-
+    if updates:
+        ws.batch_update(updates, value_input_option="RAW")
+    if result_rows:
+        _get_worksheet(RESULTS_SHEET, RESULT_COLUMNS).append_rows(result_rows, value_input_option="RAW")
     return updated_races
+
 
 def _aggregate_by_venue(settled_df: pd.DataFrame) -> pd.DataFrame:
     if settled_df.empty:
@@ -320,10 +373,10 @@ def _aggregate_by_venue(settled_df: pd.DataFrame) -> pd.DataFrame:
     venue_grp["収支(円)"] = venue_grp["総払戻額"] - venue_grp["総投資額"]
     return venue_grp.sort_values("回収率(%)", ascending=False).reset_index(drop=True)
 
-def get_daily_venue_stats(target_hd: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+def get_daily_venue_stats(target_hd: str, df: pd.DataFrame | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """指定日（当日）のみの場別成績とログを返す"""
-    ws = _get_worksheet()
-    df = _read_all_df(ws)
+    if df is None:
+        df = _read_all_df(_get_worksheet())
     if df.empty:
         return pd.DataFrame(), pd.DataFrame()
 
@@ -335,10 +388,10 @@ def get_daily_venue_stats(target_hd: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     venue_grp = _aggregate_by_venue(settled)
     return venue_grp, day_df
 
-def get_monthly_venue_stats(days: int = 30) -> tuple[pd.DataFrame, pd.DataFrame]:
+def get_monthly_venue_stats(days: int = 30, df: pd.DataFrame | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """過去N日（デフォルト30日）の場別トータル成績と日別詳細推移を返す"""
-    ws = _get_worksheet()
-    df = _read_all_df(ws)
+    if df is None:
+        df = _read_all_df(_get_worksheet())
     if df.empty:
         return pd.DataFrame(), pd.DataFrame()
 

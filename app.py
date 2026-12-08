@@ -1,22 +1,25 @@
 import os
 import re
-import pickle
 import time
 import traceback
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import streamlit as st
 import pandas as pd
-from scraper import JCD_MAP, get_racelist, get_beforeinfo, get_odds3t
-from train import MODEL_PKL, get_daily_schedule_fast
-from predictor import BET_CONFIG, check_model_bundle, predict_trifecta_ev, build_formations
+from scraper import JCD_MAP
+from train import get_daily_schedule_fast
+from predictor import BET_CONFIG
 from logger import (
+    read_logs,
+    read_results,
     get_existing_prediction,
-    get_race_result,
-    settle_results,
     get_daily_venue_stats,
     get_monthly_venue_stats,
 )
+
+# このアプリは公式サイトに直接アクセスしない（クラウドからは弾かれるため）。
+# 予想・結果の照合は PC の auto_bot.py が行い、Googleスプレッドシートに書き込む。
+# アプリはスプレッドシートを読んで表示するだけ。
 
 JST = ZoneInfo("Asia/Tokyo")
 
@@ -430,31 +433,36 @@ def style_racelist_df(df: pd.DataFrame):
         styled = styled.format(fmt_map)
     return styled
 
-@st.cache_resource
-def load_model():
-    if not os.path.exists(MODEL_PKL):
-        return None
-    with open(MODEL_PKL, "rb") as f:
-        bundle = pickle.load(f)
+LOG_TTL = 60  # 記録シートを読み直す間隔（秒）
+
+@st.cache_data(ttl=LOG_TTL, show_spinner="記録を読み込み中...")
+def load_logs() -> pd.DataFrame:
+    return read_logs()
+
+@st.cache_data(ttl=LOG_TTL, show_spinner=False)
+def load_results() -> pd.DataFrame:
     try:
-        check_model_bundle(bundle)
-    except RuntimeError:
-        return "OLD"
-    return bundle
+        return read_results()
+    except Exception:
+        return pd.DataFrame(columns=["hd", "jcd", "競艇場", "rno", "3連単", "払戻金", "記録日時"])
 
-@st.cache_data(ttl=300, show_spinner=False)
-def cached_active_venues(hd_str: str) -> list:
-    sched = get_daily_schedule_fast(hd_str)
-    if not sched:
-        return [f"{k}:{v}" for k, v in JCD_MAP.items()]
-    seen = {}
-    for item in sched:
-        seen[item["jcd"]] = item["場名"]
-    return [f"{k}:{seen[k]}" for k in sorted(seen.keys())]
-
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=6 * 3600, show_spinner="番組表を読み込み中...")
 def cached_daily_schedule(hd_str: str) -> list:
-    return get_daily_schedule_fast(hd_str)
+    try:
+        return get_daily_schedule_fast(hd_str)
+    except Exception:
+        return []
+
+def venue_options(hd_str: str, logs: pd.DataFrame) -> list:
+    seen = {}
+    for item in cached_daily_schedule(hd_str):
+        seen[str(item["jcd"]).zfill(2)] = item["場名"]
+    if not logs.empty:
+        for j in logs.loc[logs["hd"] == hd_str, "jcd"].unique():
+            seen.setdefault(str(j).zfill(2), JCD_MAP.get(str(j).zfill(2), str(j)))
+    if not seen:
+        seen = dict(JCD_MAP)
+    return [f"{k}:{seen[k]}" for k in sorted(seen.keys())]
 
 def _get_race_deadline_dt(hd_str: str, jcd_pad: str, rno: int, race_deadline_str: str = "") -> datetime | None:
     sched = cached_daily_schedule(hd_str)
@@ -474,19 +482,94 @@ def _get_race_deadline_dt(hd_str: str, jcd_pad: str, rno: int, race_deadline_str
     except Exception:
         return None
 
+def _next_race_no(hd_str: str, jcd_pad: str) -> int:
+    """その場で次に締切を迎えるレース番号（なければ12）"""
+    now = now_jst()
+    for r in range(1, 13):
+        dl = _get_race_deadline_dt(hd_str, jcd_pad, r)
+        if dl is not None and dl >= now:
+            return r
+    return 12
+
+def _formation_notation(combos: list) -> str:
+    if not combos:
+        return "－"
+    g1 = sorted({int(c.split("-")[0]) for c in combos})
+    g2 = sorted({int(c.split("-")[1]) for c in combos})
+    g3 = sorted({int(c.split("-")[2]) for c in combos})
+    return f"{''.join(map(str, g1))}-{''.join(map(str, g2))}-{''.join(map(str, g3))}（{len(combos)}点）"
+
+def build_race_result_table(day_logs: pd.DataFrame, day_results: pd.DataFrame, jcd_pad: str | None) -> pd.DataFrame:
+    """1日分の記録＋結果から、レースごとの結果・的中判定の表を作る（公式サイトにはアクセスしない）"""
+    keys = set()
+    if not day_logs.empty:
+        keys |= set(zip(day_logs["jcd"], day_logs["rno"]))
+    if not day_results.empty:
+        keys |= set(zip(day_results["jcd"], day_results["rno"]))
+    if jcd_pad:
+        keys = {k for k in keys if k[0] == jcd_pad}
+
+    res_map = {}
+    if not day_results.empty:
+        for _, r in day_results.iterrows():
+            res_map[(r["jcd"], int(r["rno"]))] = (str(r["3連単"]), int(r["払戻金"]))
+
+    rows = []
+    for jcd_k, rno_k in sorted(keys, key=lambda k: (k[0], int(k[1]))):
+        rno_k = int(rno_k)
+        sub = day_logs[(day_logs["jcd"] == jcd_k) & (day_logs["rno"] == rno_k)] if not day_logs.empty else pd.DataFrame()
+        combo, payout = res_map.get((jcd_k, rno_k), ("", None))
+        if not combo and not sub.empty and sub["確定済"].any():
+            combo = str(sub.loc[sub["確定済"], "着順結果"].iloc[0])
+            hit_rows = sub[sub["的中"]]
+            if not hit_rows.empty:
+                r0 = hit_rows.iloc[0]
+                payout = int(r0["払戻金"] * 100 // max(int(r0["投資額"]), 1))
+
+        if sub.empty:
+            main_txt, ana_txt, status, stake, ret = "予想なし", "－", "予想なし", 0, 0
+        else:
+            cat = sub["区分"].astype(str)
+            main_txt = _formation_notation(sub.loc[cat == "本線", "買い目"].astype(str).tolist())
+            ana_txt = _formation_notation(sub.loc[cat.isin(["穴目", "狙い目"]), "買い目"].astype(str).tolist())
+            stake = int(sub["投資額"].sum())
+            ret = int(sub["払戻金"].sum())
+            if not combo:
+                status = "結果待ち"
+            else:
+                hit = sub[sub["買い目"].astype(str) == combo]
+                if hit.empty:
+                    status = "❌ 不的中"
+                else:
+                    kind = "穴目" if str(hit["区分"].iloc[0]) in ["穴目", "狙い目"] else "本線"
+                    status = f"🎯 {kind}的中"
+
+        rows.append({
+            "競艇場": JCD_MAP.get(jcd_k, jcd_k),
+            "R": f"{rno_k}R",
+            "確定3連単": combo or "未確定",
+            "3連単払戻": f"{payout:,}円" if payout is not None else "-",
+            "AI本線": main_txt,
+            "AI穴目": ana_txt,
+            "判定": status,
+            "投資額": f"{stake:,}円" if stake else "-",
+            "払戻額": f"{ret:,}円" if stake else "-",
+        })
+    return pd.DataFrame(rows)
+
 st.title("競艇 3連単期待値AI（公式予想）")
 
-model_bundle = load_model()
-if model_bundle == "OLD":
-    render_mascot("学習済みモデルが旧形式だよ！特徴量を作り直したので <code>python train.py</code> で再学習してね！")
-    st.stop()
-if model_bundle is None:
-    render_mascot("まだ学習済みモデル（kyotei_lgb_model.pkl）が見つからないよ！先に <code>python train.py</code> を完了させてね！")
-    st.stop()
+logs_df = load_logs()
+results_df = load_results()
 
 with st.sidebar:
     st.markdown(f"<div style='text-align:center;'>{get_mascot_svg(90)}</div>", unsafe_allow_html=True)
     st.markdown("<div style='text-align:center; font-weight:bold; color:#0284c7; margin-bottom:12px;'>AIちゃん</div>", unsafe_allow_html=True)
+    if st.button("🔄 最新の記録に更新", width="stretch"):
+        load_logs.clear()
+        load_results.clear()
+        st.rerun()
+    st.caption(f"記録は{LOG_TTL}秒ごとに自動で読み直します。")
     st.header("公式AI基準ルール（固定）")
     st.markdown(f"""
 - **本線フォーメーション:** 通常 {BET_CONFIG['main_pts'][0]}〜{BET_CONFIG['main_pts'][1]}点（1着は上位2艇まで）
@@ -495,7 +578,7 @@ with st.sidebar:
 - **穴目フォーメーション:** {BET_CONFIG['ana_pts'][0]}〜{BET_CONFIG['ana_pts'][1]}点（本線と別の1着・期待値重視）
 - **全レース必ず予想を出します（見送りなし）**
 - **1点あたり投資額:** {BET_CONFIG['bet_unit']}円
-- **公開タイミング:** 締切10分前以降に表示
+- **公開タイミング:** 締切6分前ごろ
     """)
     st.caption("※AI確率はモデルの予測とオッズ（市場の見立て）を組み合わせて補正しています。")
 
@@ -512,74 +595,32 @@ tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "5. 場別・過去1ヶ月成績"
 ])
 
-# --- タブ1：レース買い目確認（裏作成ログの呼び出し中心・10分前までは「予想を作成中です」） ---
+# --- タブ1：レース買い目確認（記録シートを読むだけ。選び直すと即表示） ---
 with tab1:
-    render_mascot("締切10分前までに裏で作成された公式予想を表示するよ！10分より前は「予想を作成中です」と案内するね。")
+    render_mascot("締切6分前ごろに確定した公式予想を表示するよ！場とレースを選ぶだけで切り替わるよ。")
 
     col1, col2, col3 = st.columns(3)
     with col1:
-        hd = st.text_input("開催日 (YYYYMMDD)", value=now_jst().strftime("%Y%m%d"))
+        hd = st.text_input("開催日 (YYYYMMDD)", value=now_jst().strftime("%Y%m%d"), key="t1_hd")
     with col2:
-        jcd_options = cached_active_venues(hd)
-        selected_jcd = st.selectbox("競艇場を選択（開催場のみ）", jcd_options, index=0)
+        jcd_options = venue_options(hd, logs_df)
+        selected_jcd = st.selectbox("競艇場を選択", jcd_options, index=0, key="t1_venue")
         jcd = selected_jcd.split(":")[0]
     with col3:
-        rno = st.slider("レース番号 (R)", 1, 12, 12)
+        rno = st.selectbox("レース番号", list(range(1, 13)), index=_next_race_no(hd, jcd) - 1,
+                           format_func=lambda r: f"{r}R", key=f"t1_rno_{hd}_{jcd}")
 
-    if st.button("公式予想を表示する", type="primary"):
-        existing_df = get_existing_prediction(hd, jcd, rno)
+    existing_df = get_existing_prediction(hd, jcd, rno, df=logs_df)
+    deadline_dt = _get_race_deadline_dt(hd, jcd, rno)
+    dl_txt = f"（締切 {deadline_dt:%H:%M}）" if deadline_dt else ""
 
-        if not existing_df.empty:
-            render_mascot("このレースの公式買い目だよ！本線と穴目を分けて表示するね。")
-            render_locked_saved_picks(existing_df)
-        else:
-            current_dt = now_jst()
-            deadline_dt = _get_race_deadline_dt(hd, jcd, rno, "")
-            if deadline_dt is not None:
-                rem_minutes = (deadline_dt - current_dt).total_seconds() / 60.0
-                if rem_minutes > 10.0:
-                    st.info("予想を作成中です")
-                    st.stop()
-
-            with st.spinner("保存済みログがないためレース情報から算出中..."):
-                try:
-                    race = get_racelist(hd, jcd, rno)
-                    if race["boats"].empty:
-                        st.warning("レースデータが見つかりませんでした。")
-                    else:
-                        if deadline_dt is None:
-                            deadline_dt_fallback = _get_race_deadline_dt(hd, jcd, rno, race.get("deadline", ""))
-                            if deadline_dt_fallback is not None:
-                                rem_minutes = (deadline_dt_fallback - current_dt).total_seconds() / 60.0
-                                if rem_minutes > 10.0:
-                                    st.info("予想を作成中です")
-                                    st.stop()
-
-                        before = get_beforeinfo(hd, jcd, rno)
-                        odds = get_odds3t(hd, jcd, rno)
-
-                        ev_df = predict_trifecta_ev(model_bundle, race["boats"], before, odds or {}, jcd)
-                        main_form, ana_form, is_strong = build_formations(ev_df, BET_CONFIG)
-
-                        if not main_form:
-                            st.warning("フォーメーションを算出できませんでした。")
-                        else:
-                            if is_strong:
-                                render_mascot(f"本線が圧倒的！穴目は出さずに<b>【本線 {main_form['count']}点】</b>に絞って勝負するよ！")
-                            elif ana_form:
-                                render_mascot(
-                                    f"王道展開の本線 <b>{main_form['count']}点</b> ＋ 別展開の穴目 <b>{ana_form['count']}点</b>"
-                                    f"（合計 {main_form['count'] + ana_form['count']}点）だよ！"
-                                )
-                            else:
-                                render_mascot(f"別展開に妙味がないから<b>【本線 {main_form['count']}点】</b>で勝負するよ！")
-                            render_live_formations(main_form, ana_form)
-
-                        with st.expander("全120通りの確率・オッズ・期待値"):
-                            st.dataframe(ev_df, width="stretch", hide_index=True)
-                except Exception as e:  # st.stop() は BaseException 系なのでここでは捕まらない
-                    st.error(f"エラー: {e}")
-                    st.code(traceback.format_exc())
+    if not existing_df.empty:
+        render_mascot(f"{selected_jcd.split(':')[1]} {rno}R{dl_txt} の公式買い目だよ！")
+        render_locked_saved_picks(existing_df)
+    elif deadline_dt is not None and now_jst() < deadline_dt:
+        st.info(f"予想を作成中です{dl_txt}。締切6分前ごろに公開されます。公開後は左の「最新の記録に更新」を押すと表示されます。")
+    else:
+        st.warning(f"このレース{dl_txt}の予想記録はありません（Botが動いていなかった可能性があります）。")
 
 # --- タブ2：本日開催の各場ごとの一番近い締切レースとその時刻 ---
 with tab2:
@@ -623,24 +664,14 @@ with tab2:
 # --- タブ3：本日のAI回収率・成績照合 ---
 with tab3:
     today_hd_str = now_jst().strftime("%Y%m%d")
-    render_mascot(f"本日（{today_hd_str}）に確定記録された公式買い目と、最新レース結果・払戻金を自動照合して当日の的中率・回収率を表示するよ！")
+    render_mascot(f"本日（{today_hd_str}）の公式買い目と結果を集計して、当日の的中率・回収率を表示するよ！（結果の照合はBotが1分ごとに行っているよ）")
 
-    last_t3_sync = st.session_state.get("last_t3_sync", 0.0)
-    manual_sync = st.button("今すぐ最新結果と照合・再集計する", type="primary")
-
-    if manual_sync or (time.time() - last_t3_sync > 60.0) or ("t3_data" not in st.session_state):
-        with st.spinner("本日の確定レース結果と照合中..."):
-            updated = settle_results()
-            if manual_sync and updated > 0:
-                st.success(f"新たに {updated} レース分の結果を確定・照合しました！")
-            venue_df, day_logs = get_daily_venue_stats(today_hd_str)
-            st.session_state["t3_data"] = (venue_df, day_logs)
-            st.session_state["last_t3_sync"] = time.time()
-
-    venue_df, day_logs = st.session_state.get("t3_data", (pd.DataFrame(), pd.DataFrame()))
+    venue_df, day_logs = get_daily_venue_stats(today_hd_str, df=logs_df)
+    if venue_df is None:
+        venue_df = pd.DataFrame()
 
     if day_logs.empty:
-        st.info("本日の公式買い目ログはまだありません。「2. 〆切5分前 自動監視」で記録が蓄積されるとここに当日の集計が表示されます。")
+        st.info("本日の公式買い目ログはまだありません。Botが予想を記録すると、ここに当日の集計が表示されます。")
     else:
         unsettled_cnt = len(day_logs[~day_logs["確定済"]][["hd", "jcd", "rno"]].drop_duplicates())
         st.caption(f"本日の記録済み総買い目数: {len(day_logs)}点（結果待ちレース数: {unsettled_cnt}レース）")
@@ -697,53 +728,32 @@ with tab3:
             })
             st.dataframe(disp_logs, width="stretch", hide_index=True)
 
-# --- タブ4：指定した1場のレース結果＆AI的中判定 ---
+# --- タブ4：場別レース結果＆AI的中判定（記録シートと結果シートから作るので一瞬で出る） ---
 with tab4:
-    render_mascot("競艇場を1つ選んで、その日のレース結果とAI予想の的中判定を確認できるよ！")
+    render_mascot("その日のレース結果と、AIちゃんの予想が当たったかを一覧で見られるよ！")
 
     col4_1, col4_2 = st.columns(2)
     with col4_1:
         target_hd_tab4 = st.text_input("対象日 (YYYYMMDD)", value=now_jst().strftime("%Y%m%d"), key="tab4_hd")
+    day_logs_t4 = logs_df[logs_df["hd"] == str(target_hd_tab4)] if not logs_df.empty else pd.DataFrame()
+    day_res_t4 = results_df[results_df["hd"] == str(target_hd_tab4)] if not results_df.empty else pd.DataFrame()
     with col4_2:
-        jcd_options_t4 = cached_active_venues(target_hd_tab4)
-        selected_jcd_t4 = st.selectbox("競艇場を選択", jcd_options_t4, index=0, key="tab4_venue_select")
-        jcd_t4 = selected_jcd_t4.split(":")[0]
+        jcds_t4 = sorted((set(day_logs_t4["jcd"]) if not day_logs_t4.empty else set())
+                         | (set(day_res_t4["jcd"]) if not day_res_t4.empty else set()))
+        opts_t4 = ["全場"] + [f"{j}:{JCD_MAP.get(j, j)}" for j in jcds_t4]
+        selected_jcd_t4 = st.selectbox("競艇場を選択", opts_t4, index=0, key="tab4_venue_select")
+    jcd_t4 = None if selected_jcd_t4 == "全場" else selected_jcd_t4.split(":")[0]
 
-    if st.button("選択した場の結果＆的中状況を取得する", type="primary", key="tab4_fetch_btn"):
-        with st.spinner(f"{selected_jcd_t4} のレース結果とAI予想を照合中..."):
-            venue_rows_t4 = []
-            for rno_t4 in range(1, 13):
-                res = get_race_result(str(target_hd_tab4), jcd_t4, rno_t4)
-                win_combo = res.get("combo", "未確定") if res.get("finished") else "未確定"
-                payout_val = res.get("payout", 0) if res.get("finished") else None
-                payout_str = f"{int(payout_val):,}円" if payout_val is not None else "-"
-
-                pred_df = get_existing_prediction(str(target_hd_tab4), jcd_t4, rno_t4)
-                if pred_df is not None and not pred_df.empty:
-                    picks = [str(x).strip() for x in pred_df["買い目"].tolist() if str(x).strip()]
-                    ai_picks_str = f"{len(picks)}点"
-                    if win_combo == "未確定":
-                        ai_status = "結果待ち"
-                    elif win_combo in picks:
-                        ai_status = f"🎯 的中（{payout_str}）"
-                    else:
-                        ai_status = "❌ 不的中"
-                else:
-                    ai_picks_str = "－"
-                    ai_status = "予想なし"
-
-                venue_rows_t4.append({
-                    "R": f"{rno_t4}R",
-                    "確定3連単": win_combo,
-                    "3連単払戻": payout_str,
-                    "AI予想点数": ai_picks_str,
-                    "AI的中判定": ai_status
-                })
-
-            st.session_state["tab4_single_result"] = (selected_jcd_t4, pd.DataFrame(venue_rows_t4))
-
-    if "tab4_single_result" in st.session_state:
-        v_label, res_df_t4 = st.session_state["tab4_single_result"]
+    res_df_t4 = build_race_result_table(day_logs_t4, day_res_t4, jcd_t4)
+    if res_df_t4.empty:
+        st.info("この日の記録はまだありません。")
+    else:
+        done = res_df_t4[res_df_t4["判定"].str.contains("的中")]
+        n_hit = int(res_df_t4["判定"].str.startswith("🎯").sum())
+        c1, c2, c3 = st.columns(3)
+        c1.metric("確定レース数", f"{len(done)} R")
+        c2.metric("的中レース数", f"{n_hit} R")
+        c3.metric("的中率", f"{(n_hit / len(done) * 100) if len(done) else 0:.1f} %")
 
         def style_hit_cell(val):
             if "🎯" in str(val):
@@ -752,23 +762,18 @@ with tab4:
                 return "background-color: #fee2e2; color: #991b1b; font-weight: 600;"
             return ""
 
-        st.subheader(f"🚤 {v_label} レース結果・的中一覧")
-        st.dataframe(res_df_t4.style.map(style_hit_cell, subset=["AI的中判定"]), width="stretch", hide_index=True)
+        if jcd_t4 is None:
+            res_df_view = res_df_t4
+        else:
+            res_df_view = res_df_t4.drop(columns=["競艇場"])
+        st.dataframe(res_df_view.style.map(style_hit_cell, subset=["判定"]), width="stretch", hide_index=True,
+                     height=min(38 * (len(res_df_view) + 1), 800))
 
 # --- タブ5：場別・過去1ヶ月成績（今回は変更せず現状のまま維持） ---
 with tab5:
     render_mascot("過去1ヶ月間（30日間）の競艇場別トータル的中率・回収率と、各場の毎日（日別）の的中率推移を自動更新でチェックできるよ！")
 
-    last_t5_sync = st.session_state.get("last_t5_sync", 0.0)
-    refresh_t5 = st.button("今すぐ過去1ヶ月成績を再取得する", type="primary")
-
-    if refresh_t5 or (time.time() - last_t5_sync > 60.0) or ("t5_data" not in st.session_state):
-        with st.spinner("過去30日間の確定ログを集計中..."):
-            m_venue_df, m_daily_df = get_monthly_venue_stats(days=30)
-            st.session_state["t5_data"] = (m_venue_df, m_daily_df)
-            st.session_state["last_t5_sync"] = time.time()
-
-    m_venue_df, m_daily_df = st.session_state.get("t5_data", (pd.DataFrame(), pd.DataFrame()))
+    m_venue_df, m_daily_df = get_monthly_venue_stats(days=30, df=logs_df)
 
     if m_venue_df.empty:
         st.info("過去1ヶ月間の確定済みレースデータがありません。")
