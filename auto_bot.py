@@ -92,14 +92,19 @@ def load_schedule(hd: str) -> dict[str, dict[int, str]]:
     return sched
 
 
-def load_outer_stats(hd: str) -> dict[str, tuple[int, int]]:
-    """選手(登録番号)ごとの (4〜6コースからの1着回数, 4〜6コースの出走回数)。
-    history_cache（過去のレース結果）から1日1回だけ集計し、ファイルに保存する。
+def load_racer_stats(hd: str) -> dict:
+    """選手(登録番号)ごとの成績を history_cache（過去のレース結果）から1日1回だけ集計して保存する。
+      "outer":  {登録番号: (4〜6コースからの1着回数, 4〜6コースの出走回数)}   … 外の伸びの判定用
+      "course": {登録番号: {コース: (出走, 1着, 2連対, 3連対)}}                … 判断材料の表示用
     朝の最初の起動時に、直近3日分の結果も history_cache に追加する。"""
-    path = os.path.join(STATS_DIR, f"{hd}.json")
+    path = os.path.join(STATS_DIR, f"{hd}_v2.json")
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
-            return {k: tuple(v) for k, v in json.load(f).items()}
+            raw = json.load(f)
+        return {
+            "outer": {k: tuple(v) for k, v in raw.get("outer", {}).items()},
+            "course": {k: {int(c): tuple(v) for c, v in d.items()} for k, d in raw.get("course", {}).items()},
+        }
 
     from train import load_day, CACHE_DIR
     base = datetime.strptime(hd, "%Y%m%d")
@@ -115,20 +120,32 @@ def load_outer_stats(hd: str) -> dict[str, tuple[int, int]]:
             frames.append(pd.read_csv(fp, dtype={"登録番号": str}, usecols=["登録番号", "着順", "展示進入"]))
         except Exception:
             pass
-    stats: dict[str, tuple[int, int]] = {}
+    outer, course = {}, {}
     if frames:
         df = pd.concat(frames, ignore_index=True)
-        outer = df[pd.to_numeric(df["展示進入"], errors="coerce") >= 4]
-        g = outer.groupby("登録番号")["着順"].agg(starts="size", wins=lambda x: int((x == 1).sum()))
-        stats = {str(reg): (int(r["wins"]), int(r["starts"])) for reg, r in g.iterrows()}
+        df["展示進入"] = pd.to_numeric(df["展示進入"], errors="coerce")
+        df = df.dropna(subset=["展示進入"])
+        df["展示進入"] = df["展示進入"].astype(int)
+        o = df[df["展示進入"] >= 4].groupby("登録番号")["着順"].agg(starts="size", wins=lambda x: int((x == 1).sum()))
+        outer = {str(reg): (int(r["wins"]), int(r["starts"])) for reg, r in o.iterrows()}
+        g = df.groupby(["登録番号", "展示進入"])["着順"].agg(
+            starts="size",
+            w1=lambda x: int((x == 1).sum()),
+            w2=lambda x: int((x <= 2).sum()),
+            w3=lambda x: int((x <= 3).sum()),
+        )
+        for (reg, c), r in g.iterrows():
+            course.setdefault(str(reg), {})[int(c)] = (int(r["starts"]), int(r["w1"]), int(r["w2"]), int(r["w3"]))
     os.makedirs(STATS_DIR, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(stats, f, ensure_ascii=False)
-    print(f"  -> 選手の外コース成績を集計: {len(stats)}人（{len(frames)}日分）")
-    return stats
+        json.dump({"outer": outer, "course": {k: {str(c): v for c, v in d.items()} for k, d in course.items()}},
+                  f, ensure_ascii=False)
+    print(f"  -> 選手のコース別成績を集計: {len(course)}人（{len(frames)}日分）")
+    return {"outer": outer, "course": course}
 
 
-def build_race_info(boats_df: pd.DataFrame, before: dict, outer_record: dict) -> list[dict]:
+def build_race_info(boats_df: pd.DataFrame, before: dict, outer_record: dict,
+                    course_stats: dict | None = None) -> list[dict]:
     """カードの下に出す判断材料（各艇）"""
     ex = (before or {}).get("ex_data") or {}
     times = {int(b): d.get("展示タイム") for b, d in ex.items() if d.get("展示タイム")}
@@ -138,7 +155,11 @@ def build_race_info(boats_df: pd.DataFrame, before: dict, outer_record: dict) ->
         b = int(r["枠番"])
         d = ex.get(b) or {}
         wins, starts = outer_record.get(b, (0, 0))
+        c = d.get("展示進入") or b
+        cs = ((course_stats or {}).get(str(r.get("登録番号", ""))) or {}).get(int(c))
         out.append({
+            "コース成績": ({"コース": int(c), "出走": cs[0], "1着": cs[1], "2連": cs[2], "3連": cs[3]}
+                       if cs else {"コース": int(c), "出走": 0, "1着": 0, "2連": 0, "3連": 0}),
             "枠": b,
             "選手": str(r.get("選手名", "")),
             "級": str(r.get("級別", "")),
@@ -193,10 +214,11 @@ def run_auto_bot(max_diff_min: float = 13.0, min_diff_min: float = 1.0, force_te
 
     schedule = load_schedule(hd)
     try:
-        outer_stats = load_outer_stats(hd)
+        racer_stats = load_racer_stats(hd)
     except Exception as e:
-        print(f"  -> 外コース成績の集計エラー: {e}")
-        outer_stats = {}
+        print(f"  -> 選手成績の集計エラー: {e}")
+        racer_stats = {"outer": {}, "course": {}}
+    outer_stats = racer_stats["outer"]
     active_jcds = sorted(schedule.keys()) or get_today_active_venues(hd)
     print(f"  -> 本日開催場 ({len(active_jcds)}場): {[JCD_MAP.get(j, j) for j in active_jcds]}")
 
@@ -268,7 +290,8 @@ def run_auto_bot(max_diff_min: float = 13.0, min_diff_min: float = 1.0, force_te
                 )
                 if saved:
                     try:
-                        save_race_info(hd, jcd_pad, rno, build_race_info(race["boats"], before, outer_record))
+                        save_race_info(hd, jcd_pad, rno, build_race_info(race["boats"], before, outer_record,
+                                                                         racer_stats["course"]))
                     except Exception as e:
                         print(f"     ⚠️ 判断材料の保存エラー: {e}")
                     recorded_races += 1

@@ -654,10 +654,20 @@ def render_boat_info(boats: list):
         ex_txt = "-" if not ex_t else f"{float(ex_t):.2f}（{rank}位）"
         if rank == 1:
             ex_txt = f'<span class="info-good">{ex_txt}</span>'
-        wins, starts = int(b.get("外1着") or 0), int(b.get("外出走") or 0)
-        outer_txt = f"{wins}勝／{starts}走（{wins / starts * 100:.0f}%）" if starts else "-"
-        if wins >= 1:
-            outer_txt = f'<span class="info-good">{outer_txt}</span>'
+        cs = b.get("コース成績") or {}
+        n = int(cs.get("出走") or 0)
+        if n:
+            c_no = int(cs.get("コース") or 0)
+            w1, w3 = int(cs.get("1着") or 0), int(cs.get("3連") or 0)
+            outer_txt = f"{c_no}コース 1着{w1}/{n}走（{w1 / n * 100:.0f}%）・3連対{w3 / n * 100:.0f}%"
+            # そのコースの平均的な1着率の1.5倍以上なら緑
+            base = {1: 0.55, 2: 0.14, 3: 0.12, 4: 0.10, 5: 0.06, 6: 0.03}.get(c_no, 0.1)
+            if n >= 5 and w1 / n >= base * 1.5:
+                outer_txt = f'<span class="info-good">{outer_txt}</span>'
+        elif cs:
+            outer_txt = f"{int(cs.get('コース') or 0)}コース 出走記録なし"
+        else:
+            outer_txt = "-"
         name = " ".join(str(b.get("選手", "")).replace("\u3000", " ").split())
         win = b.get("勝率")
         mot = b.get("モーター")
@@ -670,11 +680,11 @@ def render_boat_info(boats: list):
     html = (
         "<div class='info-wrap'><table class='info-table'><thead><tr>"
         "<th>進入</th><th>艇</th><th>選手</th><th>級</th><th>展示タイム</th><th>チルト</th>"
-        "<th>外コース成績<br>（4〜6コース）</th><th>全国勝率</th><th>モーター</th>"
+        "<th>展示コースでの成績</th><th>全国勝率</th><th>モーター</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
         "<div style='font-size:11px; color:#64748b; margin:-10px 0 14px;'>"
-        "進入は展示航走のもの。外コース成績＝過去約4か月の結果で、4〜6コースから出走した回数と、そのうちの1着回数（勝率）。"
-        "緑＝展示タイム1位・外から1着実績あり、赤＝チルト3度</div>"
+        "進入は展示航走のもの。展示コースでの成績＝過去の結果で、その選手が今回の展示と同じコースから出走したときの1着回数と3連対率。"
+        "緑＝展示タイム1位・そのコースの平均より1.5倍以上勝っている、赤＝チルト3度</div>"
     )
     st.markdown(html, unsafe_allow_html=True)
 
@@ -1028,7 +1038,7 @@ def render_nerai_banner():
             st.markdown(
                 f'<div style="padding:6px 4px; font-size:14px;"><b>{JCD_MAP.get(r["jcd"], r["jcd"])} {r["rno"]}R</b>'
                 f'（締切 {r["deadline"]:%H:%M}・<b style="color:#b45309;">あと{r["mins"]}分</b>）　'
-                f'{r["label"]}　{notation_line_html(r["notation"]).replace("boat-ball", "boat-ball nerai-mini")}'
+                f'{r["label"]}'
                 f'<div style="font-size:12px; color:#78350f; margin-top:2px;">{r["comment"]}</div></div>',
                 unsafe_allow_html=True,
             )
