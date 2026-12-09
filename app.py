@@ -214,6 +214,7 @@ st.markdown("""
     margin-top: 6px;
 }
 .pick-line { flex-wrap: nowrap; }
+.boat-ball.nerai-mini { width: 24px; height: 24px; line-height: 20px; font-size: 13px; vertical-align: middle; }
 .info-wrap { overflow-x: auto; margin: -6px 0 16px; }
 .info-table {
     width: 100%;
@@ -977,6 +978,74 @@ with st.sidebar:
     legend_html = "".join([boat_badge_html(i) for i in range(1, 7)])
     st.markdown(legend_html, unsafe_allow_html=True)
 
+def _jump_to_race(hd_j: str, jcd_j: str, rno_j: int):
+    """狙い目の帯のボタン：タブ1の表示レースを切り替える"""
+    st.session_state["t1_hd"] = hd_j
+    opts = venue_options(hd_j, logs_df)
+    st.session_state["t1_venue"] = next((o for o in opts if o.startswith(f"{jcd_j}:")), opts[0])
+    st.session_state[f"t1_rno_{hd_j}_{jcd_j}"] = int(rno_j)
+
+def _active_nerai_races() -> list[dict]:
+    """今日の狙い目レースのうち、まだ締切前のもの（締切が近い順）"""
+    if logs_df.empty:
+        return []
+    today = now_jst().strftime("%Y%m%d")
+    now = now_jst()
+    sub = logs_df[(logs_df["hd"] == today) & logs_df["区分"].astype(str).str.startswith("狙い目")]
+    out = []
+    for (jcd_n, rno_n), g in sub.groupby(["jcd", "rno"]):
+        dl = _get_race_deadline_dt(today, jcd_n, int(rno_n))
+        if dl is None:  # 番組表が取れないときは「記録の13分後」を締切の目安にする
+            try:
+                rec = datetime.strptime(str(g["記録日時"].iloc[0]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=JST)
+                dl = rec + pd.Timedelta(minutes=13)
+            except Exception:
+                continue
+        if dl <= now:
+            continue
+        out.append({
+            "hd": today, "jcd": jcd_n, "rno": int(rno_n), "deadline": dl,
+            "mins": int((dl - now).total_seconds() // 60),
+            "label": str(g["区分"].iloc[0]), "notation": _group_notation(g),
+            "comment": _first_text(g, "展開予想"),
+        })
+    return sorted(out, key=lambda x: x["deadline"])
+
+def render_nerai_banner():
+    races = _active_nerai_races()
+    if not races:
+        return
+    st.markdown(
+        '<div style="display:flex; align-items:center; gap:12px; background:linear-gradient(90deg,#fef3c7,#fde68a); '
+        'border:2px solid #f59e0b; border-radius:14px; padding:8px 14px; margin:4px 0 6px;">'
+        f'<div style="flex-shrink:0;">{get_mascot_svg(54, "sparkle")}</div>'
+        '<div style="font-size:18px; font-weight:900; color:#92400e;">✨ 狙い目のレースがあるよ！</div></div>',
+        unsafe_allow_html=True,
+    )
+    for r in races:
+        c_txt, c_btn = st.columns([5, 1])
+        with c_txt:
+            st.markdown(
+                f'<div style="padding:6px 4px; font-size:14px;"><b>{JCD_MAP.get(r["jcd"], r["jcd"])} {r["rno"]}R</b>'
+                f'（締切 {r["deadline"]:%H:%M}・<b style="color:#b45309;">あと{r["mins"]}分</b>）　'
+                f'{r["label"]}　{notation_line_html(r["notation"]).replace("boat-ball", "boat-ball nerai-mini")}'
+                f'<div style="font-size:12px; color:#78350f; margin-top:2px;">{r["comment"]}</div></div>',
+                unsafe_allow_html=True,
+            )
+        with c_btn:
+            if st.button("このレースを見る", key=f"nerai_{r['jcd']}_{r['rno']}", width="stretch",
+                         on_click=_jump_to_race, args=(r["hd"], r["jcd"], r["rno"])):
+                st.rerun()  # 帯だけでなくページ全体を描き直して、タブ1を切り替える
+
+# 帯だけを60秒ごとに更新（ページ全体は再読み込みしない）
+if hasattr(st, "fragment"):
+    @st.fragment(run_every=60)
+    def _nerai_banner_fragment():
+        render_nerai_banner()
+    _nerai_banner_fragment()
+else:
+    render_nerai_banner()
+
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "1. レース買い目確認（公式ロック）",
     "2. 各場の直近締切レース",
@@ -992,14 +1061,20 @@ with tab1:
 
     col1, col2, col3 = st.columns(3)
     with col1:
-        hd = st.text_input("開催日 (YYYYMMDD)", value=now_jst().strftime("%Y%m%d"), key="t1_hd")
+        if "t1_hd" not in st.session_state:
+            st.session_state["t1_hd"] = now_jst().strftime("%Y%m%d")
+        hd = st.text_input("開催日 (YYYYMMDD)", key="t1_hd")
     with col2:
         jcd_options = venue_options(hd, logs_df)
-        selected_jcd = st.selectbox("競艇場を選択", jcd_options, index=0, key="t1_venue")
+        if st.session_state.get("t1_venue") not in jcd_options:
+            st.session_state["t1_venue"] = jcd_options[0]
+        selected_jcd = st.selectbox("競艇場を選択", jcd_options, key="t1_venue")
         jcd = selected_jcd.split(":")[0]
     with col3:
-        rno = st.selectbox("レース番号", list(range(1, 13)), index=_next_race_no(hd, jcd) - 1,
-                           format_func=lambda r: f"{r}R", key=f"t1_rno_{hd}_{jcd}")
+        rno_key = f"t1_rno_{hd}_{jcd}"
+        if rno_key not in st.session_state:
+            st.session_state[rno_key] = _next_race_no(hd, jcd)
+        rno = st.selectbox("レース番号", list(range(1, 13)), format_func=lambda r: f"{r}R", key=rno_key)
 
     existing_df = get_existing_prediction(hd, jcd, rno, df=logs_df)
     deadline_dt = _get_race_deadline_dt(hd, jcd, rno)
