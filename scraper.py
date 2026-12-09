@@ -133,11 +133,17 @@ def get_beforeinfo(hd: str, jcd: str, rno: int) -> dict:
     tbodies = soup.select("div.table1 table tbody.is-fs12")
     for idx, tb in enumerate(tbodies[:6], start=1):
         tds = [td.get_text(strip=True) for td in tb.select("td")]
+        # 並びは [体重][展示タイム][チルト]…、2行目に[調整重量 0.0]がある。
+        # 旧版は「x.x」に合う値を全部チルトとして上書きしていたので、調整重量で消えていた。
+        # 展示タイムの直後に出てくる値だけをチルトとして読む。
+        seen_ex = False
         for val in tds:
-            if re.match(r"^[67]\.\d{2}$", val):
+            if not seen_ex and re.match(r"^[67]\.\d{2}$", val):
                 ex_data[idx]["展示タイム"] = float(val)
-            elif re.match(r"^-?\d\.\d$", val):
+                seen_ex = True
+            elif seen_ex and re.match(r"^[-+]?\d\.\d$", val):
                 ex_data[idx]["チルト"] = float(val)
+                break
 
     course_rows = soup.select("table.is-w495 tbody tr")
     for course_idx, tr in enumerate(course_rows[:6], start=1):

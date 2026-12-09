@@ -5,8 +5,9 @@
 2. モデル確率とオッズ（市場の見立て）を対数で混ぜて確率を補正
    → モデル単独の確率は大穴ほど過大評価になりやすく、EV>1 の買い目の多くが
      「モデルの誤差」になってしまうため。
-3. フォーメーションの選び方を「的中率 × 回収期待値」のバランスで総当たり探索。
-   本線が圧倒的なレースは穴目を出さず、本線の点数も絞る。
+3. フォーメーションは総当たり探索。レースを「1・2着鉄板／1着鉄板／通常」に分けて点数を変える。
+   穴目は 差し・まくり・まくり差し・カドまくり・攻め流れBOX・外の伸び（チルト跳ね）・総合 の展開を
+   すべて作って比べ、最も良いものを採用する。
 """
 import math
 from itertools import combinations
@@ -20,13 +21,19 @@ from train import build_features, FEATURE_COLS, MODEL_VERSION, trifecta_probs_fr
 # ==========================================
 BET_CONFIG = {
     "model_weight": 0.6,          # 確率の混ぜ方: モデル^w × 市場^(1-w)。1.0でモデルのみ、0.0でオッズのみ
-    "main_pts": (4, 8),           # 通常時の本線フォーメーション点数
-    "main_pts_strong": (2, 5),    # 本線が圧倒的なときは点数を絞る
-    "ana_pts": (3, 6),            # 穴目フォーメーション点数
-    "strong_win_prob": 0.55,      # 1着本命の確率がこれ以上 かつ…
-    "strong_cover": 0.40,         # …本線の合成的中率がこれ以上なら「本線が圧倒的」→ 穴目なし
-    "ana_min_ev": 0.0,            # 穴目の最低平均期待値。0なら本線が圧倒的でない限り必ず出す
-                                  # （1.0などにすると「妙味がある時だけ」穴目を出す）
+    # --- レースのタイプ判定 ---
+    "solid_first_prob": 0.60,     # 1着本命の確率がこれ以上なら「1着が硬い」
+    "solid_second_prob": 0.45,    # 本命が1着のとき、2着本命の確率がこれ以上なら「2着も硬い」
+    # --- タイプ別の点数 ---
+    "pts_solid12": (2, 4),        # 1・2着とも硬い → 1-2着固定で絞る（穴目なし）
+    "pts_solid1": (6, 10),        # 1着だけ硬い → 1着固定で本線を広げる（穴目なし）
+    "main_pts": (4, 8),           # それ以外の本線
+    "ana_pts": (3, 6),            # 穴目
+    "ana_min_ev": 0.0,            # 穴目の最低平均期待値（0なら必ず出す）
+    # --- 穴目の注目艇（伸び型の外枠） ---
+    "tilt_threshold": 0.5,        # チルトがこれ以上で…
+    "outer_course_min": 4,        # …展示進入がこのコース以降の艇を「注目艇」とする
+    "focus_bonus": 1.3,           # 注目艇の展開は、モデルがチルトを知らない分だけ評価を上乗せ
     "bet_unit": 100,
 }
 
@@ -88,88 +95,329 @@ def _all_subsets(items: list, min_size: int, max_size: int) -> list:
     return out
 
 
-def _search_formation(lookup: dict, boats: list, g1_cands: list, pts_range: tuple,
-                      exclude: set, objective) -> dict | None:
-    """1着/2着/3着の艇の組み合わせを総当たりし、objective が最大のフォーメーションを返す"""
-    best, best_score = None, -float("inf")
+def _j(bs) -> str:
+    return "".join(str(x) for x in sorted(bs))
+
+
+def _iter_structures(boats: list, g1_cands: list, allow_fold: bool = True):
+    """買い方の候補を列挙する。
+    (種類, 買い目リスト, 表記, 2着に来うる艇の集合, 情報)
+      フォーメーション : 3-156-1456
+      折り返し(1着固定): 3-156=4   … 3-1-4,3-4-1,3-5-4,3-4-5,3-6-4,3-4-6
+      折り返し(1・2着) : 3=4-156   … 3-4-1,4-3-1,3-4-5,4-3-5,…"""
     g23 = _all_subsets(boats, 1, 5)
     for g1 in _all_subsets(g1_cands, 1, 2):
         for g2 in g23:
+            # 2着に複数艇を置くならその艇は3着にも置く／1着に複数艇を置くならその艇は3着にも置く
             for g3 in g23:
-                combos = [f"{a}-{b}-{c}" for a in g1 for b in g2 for c in g3 if a != b and a != c and b != c]
-                n = len(combos)
-                if not (pts_range[0] <= n <= pts_range[1]):
+                if len(g2) >= 2 and not set(g2) <= set(g3):
                     continue
-                if any(c in exclude or c not in lookup for c in combos):
+                if len(g1) >= 2 and not set(g1) <= set(g3):
                     continue
-                probs = [lookup[c][0] for c in combos]
-                evs = [lookup[c][0] * lookup[c][1] for c in combos]
-                sum_prob, avg_ev = sum(probs), sum(evs) / n
-                score = objective(sum_prob, avg_ev, n)
-                if score is not None and score > best_score:
-                    best_score = score
-                    best = {
-                        "g1": sorted(g1), "g2": sorted(g2), "g3": sorted(g3),
-                        "combos": combos, "count": n,
-                        "sum_prob": round(sum_prob * 100, 2), "avg_ev": round(avg_ev, 2),
-                    }
+                combos = [f"{x}-{y}-{z}" for x in g1 for y in g2 for z in g3 if len({x, y, z}) == 3]
+                if combos:
+                    yield ("formation", combos, f"{_j(g1)}-{_j(g2)}-{_j(g3)}", set(g2),
+                           {"g1": sorted(g1), "g2": sorted(g2), "g3": sorted(g3)})
+    if not allow_fold:
+        return
+    seen_w2 = set()
+    for a in g1_cands:
+        others = [x for x in boats if x != a]
+        for b in others:
+            rest = [x for x in others if x != b]
+            for S in _all_subsets(rest, 1, 4):
+                combos = [f"{a}-{x}-{b}" for x in S] + [f"{a}-{b}-{x}" for x in S]
+                yield ("fold1", combos, f"{a}-{_j(S)}={b}", set(S) | {b},
+                       {"g1": [a], "g2": sorted(set(S) | {b}), "g3": sorted(set(S) | {b}),
+                        "axis": b, "others": sorted(S)})
+            # 1・2着の裏表は、2艇とも1着候補のときだけ（1着候補でない艇を1着にしない）
+            if b not in g1_cands:
+                continue
+            key = frozenset((a, b))
+            if key in seen_w2:
+                continue
+            seen_w2.add(key)
+            for S in _all_subsets(rest, 1, 4):
+                combos = [f"{a}-{b}-{x}" for x in S] + [f"{b}-{a}-{x}" for x in S]
+                yield ("fold12", combos, f"{min(a, b)}={max(a, b)}-{_j(S)}", {a, b},
+                       {"g1": sorted([a, b]), "g2": sorted([a, b]), "g3": sorted(S)})
+
+
+def _search_formation(lookup: dict, boats: list, g1_cands: list, pts_range: tuple,
+                      exclude: set, objective, require_g2: set | None = None,
+                      allow_fold: bool = True) -> dict | None:
+    """フォーメーション・折り返しを総当たりし、objective が最大の買い方を返す"""
+    best, best_score = None, -float("inf")
+    for kind, combos, notation, second_set, g in _iter_structures(boats, g1_cands, allow_fold):
+        if require_g2 and not require_g2 <= second_set:
+            continue
+        n = len(combos)
+        if not (pts_range[0] <= n <= pts_range[1]):
+            continue
+        if any(c in exclude or c not in lookup for c in combos):
+            continue
+        probs = [lookup[c][0] for c in combos]
+        evs = [lookup[c][0] * lookup[c][1] for c in combos]
+        sum_prob, avg_ev = sum(probs), sum(evs) / n
+        score = objective(sum_prob, avg_ev, n)
+        if score is not None and score > best_score:
+            best_score = score
+            best = dict(g, kind=kind, notation=notation, combos=combos, count=n,
+                        sum_prob=round(sum_prob * 100, 2), avg_ev=round(avg_ev, 2))
     return best
 
 
-def build_formations(ev_df: pd.DataFrame, cfg: dict = BET_CONFIG) -> tuple[dict | None, dict | None, bool]:
+def find_focus_boats(before_info: dict | None, cfg: dict = BET_CONFIG) -> list[int]:
+    """チルトを跳ねている外枠（伸び型）の艇を探す"""
+    if not before_info:
+        return []
+    out = []
+    for b, d in (before_info.get("ex_data") or {}).items():
+        try:
+            tilt = float(d.get("チルト") or 0.0)
+            course = int(d.get("展示進入") or b)
+        except (TypeError, ValueError):
+            continue
+        if tilt >= cfg["tilt_threshold"] and course >= cfg["outer_course_min"]:
+            out.append((tilt, int(b)))
+    return [b for _, b in sorted(out, reverse=True)]
+
+
+def _course_map(before_info: dict | None, boats: list) -> dict[int, int]:
+    """コース → 艇番（展示進入を使う。無ければ枠なり）"""
+    cmap = {}
+    ex = (before_info or {}).get("ex_data") or {}
+    for b in boats:
+        d = ex.get(b) or ex.get(str(b)) or {}
+        try:
+            c = int(d.get("展示進入") or b)
+        except (TypeError, ValueError):
+            c = b
+        cmap.setdefault(c, b)
+    for b in boats:  # 重複などで欠けたコースは枠なりで補う
+        if b not in cmap.values():
+            for c in range(1, 7):
+                if c not in cmap:
+                    cmap[c] = b
+                    break
+    return cmap
+
+
+def _best_ana_scenario(lookup, boats, main, ranked, before_info, focus, has_odds, cfg) -> dict | None:
+    """差し・まくり・まくり差し・カドまくり・攻め流れBOX・外の伸び・総合 の各展開を作って比べ、
+    「的中率 × 期待値」が最も良い展開を穴目にする"""
+    c = _course_map(before_info, boats)
+    exclude = set(main["combos"])
+
+    def obj(bonus=1.0):
+        def f(sum_prob, avg_ev, n):
+            if has_odds and avg_ev < cfg["ana_min_ev"]:
+                return None
+            return bonus * (avg_ev if has_odds else 1.0) * (sum_prob ** 0.3)
+        return f
+
+    cands = []
+    def add(name, g1, req=None, bonus=1.0):
+        if any(b is None for b in g1) or (req and any(b is None for b in req)):
+            return
+        f = _search_formation(lookup, boats, g1, cfg["ana_pts"], exclude, obj(bonus), set(req) if req else None)
+        if f:
+            f = dict(f, first=g1[0] if len(g1) == 1 else None, req=req[0] if req else None)
+            cands.append((obj(bonus)(f["sum_prob"] / 100, f["avg_ev"], f["count"]), name, f))
+
+    add("差し", [c.get(2)], [c.get(1)])
+    add("まくり", [c.get(3)], [c.get(4)])
+    add("まくり差し", [c.get(3)], [c.get(1)])
+    add("まくり差し", [c.get(4)], [c.get(1)])
+    add("カドまくり", [c.get(4)], [c.get(5)])
+    if focus:
+        add("外の伸び", [focus[0]], None, cfg["focus_bonus"])
+    alt_first = [b for b in ranked if b not in main["g1"]][:3]
+    add("総合", alt_first)
+
+    # 2・3コースが攻めて流れる → 1・4・5コースのBOX
+    box = [c.get(1), c.get(4), c.get(5)]
+    if all(b is not None for b in box):
+        combos = [f"{x}-{y}-{z}" for x in box for y in box for z in box if len({x, y, z}) == 3]
+        if all(cb in lookup and cb not in exclude for cb in combos):
+            probs = [lookup[cb][0] for cb in combos]
+            avg_ev = sum(lookup[cb][0] * lookup[cb][1] for cb in combos) / len(combos)
+            sc = obj()(sum(probs), avg_ev, len(combos))
+            if sc is not None:
+                g = sorted(box)
+                cands.append((sc, "攻め流れBOX", {
+                    "g1": g, "g2": g, "g3": g, "combos": combos, "count": len(combos),
+                    "kind": "box", "notation": f"{_j(g)}BOX",
+                    "sum_prob": round(sum(probs) * 100, 2), "avg_ev": round(avg_ev, 2)}))
+
+    if not cands:
+        return None
+    score, name, best = max(cands, key=lambda x: x[0])
+    best = dict(best)
+    best["scenario"] = name
+    return best
+
+
+def _kimarite(first: int, second_set: set, course_of: dict, c1_boat: int | None) -> str:
+    """1着の艇のコースと2着の相手から決まり手を決める"""
+    course = course_of.get(first, first)
+    if course == 1:
+        return "逃げ"
+    if course == 2:
+        return "差し"
+    with_c1 = c1_boat is not None and c1_boat in second_set
+    if course == 3:
+        return "まくり差し" if with_c1 else "まくり"
+    if course == 4:
+        return "まくり差し" if with_c1 else "カドまくり"
+    return "まくり差し" if with_c1 else "差し"
+
+
+def make_comments(main: dict | None, ana: dict | None, info: dict, before_info: dict | None,
+                  names: dict | None, boats: list) -> None:
+    """買い目の下に出す展開予想（決まり手入りのひとこと）を main / ana に書き込む"""
+    names = names or {}
+    cmap = _course_map(before_info, boats)          # コース → 艇
+    course_of = {b: c for c, b in cmap.items()}    # 艇 → コース
+    c1 = cmap.get(1)
+
+    def nm(b) -> str:
+        full = str(names.get(b, "")).replace("\u3000", " ").strip()
+        sur = full.split()[0] if full else ""
+        return f"{b}号艇の{sur}" if sur else f"{b}号艇"
+
+    if main:
+        firsts = main["g1"]
+        a = firsts[0] if len(firsts) == 1 else None
+        if info.get("type") == "1・2着鉄板":
+            a, b = main["g1"][0], main["g2"][0]
+            main["comment"] = f"{nm(a)}の{_kimarite(a, {b}, course_of, c1)}一択！2着は{nm(b)}がしっかり続く"
+        elif info.get("type") == "1着鉄板":
+            main["comment"] = f"{nm(a)}の{_kimarite(a, set(main['g2']), course_of, c1)}は堅い！2・3着は混戦なので手広く"
+        elif a is not None and main.get("kind") == "fold1":
+            k = _kimarite(a, set(main["g2"]), course_of, c1)
+            main["comment"] = f"{nm(a)}の{k}が本線！{nm(main['axis'])}が2・3着に残る"
+        elif a is not None:
+            k = _kimarite(a, set(main["g2"]), course_of, c1)
+            main["comment"] = f"{nm(a)}の{k}が本線！相手は{'・'.join(map(str, main['g2']))}号艇"
+        else:
+            x, y = sorted(firsts, key=lambda b: course_of.get(b, b))
+            kx = _kimarite(x, set(main["g2"]), course_of, c1)
+            ky = _kimarite(y, set(main["g2"]), course_of, c1)
+            main["comment"] = f"{nm(x)}の{kx}が本線、{nm(y)}の{ky}も十分"
+
+    if ana:
+        sc = ana.get("scenario", "")
+        f = ana.get("first")
+        r = ana.get("req")
+        if sc == "攻め流れBOX":
+            ana["comment"] = "2・3コースが攻めて流れる展開！残った1・4・5コースで決着の波乱"
+        elif f is None:
+            fs = sorted(ana["g1"], key=lambda b: course_of.get(b, b))
+            parts = [f"{nm(b)}の{_kimarite(b, set(ana['g2']), course_of, c1)}" for b in fs]
+            ana["comment"] = "か".join(parts) + "で波乱！"
+        elif sc == "差し":
+            ana["comment"] = f"{nm(f)}の差しが決まれば波乱！"
+        elif sc == "まくり":
+            ana["comment"] = f"{nm(f)}のまくり一撃！" + (f"{nm(r)}がついてくる" if r else "")
+        elif sc == "まくり差し":
+            ana["comment"] = f"{nm(f)}のまくり差しがズバッと決まる展開"
+        elif sc == "カドまくり":
+            ana["comment"] = f"カドから{nm(f)}が一気にまくる！" + (f"{nm(r)}が続く" if r else "")
+        elif sc == "外の伸び":
+            ana["comment"] = f"チルトを跳ねた{nm(f)}が伸びて{_kimarite(f, set(ana['g2']), course_of, c1)}！"
+        else:
+            ana["comment"] = f"{nm(f)}の{_kimarite(f, set(ana['g2']), course_of, c1)}で波乱！"
+
+
+def build_formations(ev_df: pd.DataFrame, cfg: dict = BET_CONFIG,
+                     before_info: dict | None = None, names: dict | None = None) -> tuple[dict | None, dict | None, dict]:
     """本線フォーメーション（必ず出す）と穴目フォーメーション（条件付き）を作る。
-    戻り値: (本線, 穴目 or None, 本線が圧倒的か)"""
+    戻り値: (本線, 穴目 or None, 情報 {"type": レースのタイプ, "focus": 注目艇, ...})
+
+    レースのタイプ
+      1・2着鉄板 : 1着・2着とも硬い → 1-2着固定で 2〜4点、穴目なし
+      1着鉄板    : 1着は硬いが2・3着は混戦 → 1着固定で本線 6〜10点、穴目なし
+      通常       : 本線 4〜8点 ＋ 穴目
+    チルト跳ねの外枠（注目艇）がいる場合は、本線が硬くても「通常」とし、その艇1着の穴目を出す
+    （モデルはチルトを学習していないため、ルールで補う）。"""
+    info = {"type": "通常", "focus": None, "p1": 0.0, "p2_given_1": 0.0}
     if ev_df is None or ev_df.empty:
-        return None, None, False
+        return None, None, info
 
     lookup = {r["買い目"]: (r["AI的中確率(%)"] / 100.0, r["直前オッズ"]) for _, r in ev_df.iterrows()}
     has_odds = (ev_df["直前オッズ"] > 0).sum() >= 20
     if has_odds:
         lookup = {c: v for c, v in lookup.items() if v[1] > 0}
 
-    first = ev_df["買い目"].str.split("-").str[0].astype(int)
-    win_prob = (ev_df["AI的中確率(%)"] / 100.0).groupby(first).sum().sort_values(ascending=False)
+    parts = ev_df["買い目"].str.split("-")
+    first = parts.str[0].astype(int)
+    second = parts.str[1].astype(int)
+    p = ev_df["AI的中確率(%)"] / 100.0
+    win_prob = p.groupby(first).sum().sort_values(ascending=False)
     ranked = [int(b) for b in win_prob.index]
     boats = sorted({int(x) for c in lookup for x in c.split("-")})
 
-    # --- 本線: 1着は上位2艇まで。的中率と回収期待値のバランスが最も良い形 ---
+    top1 = ranked[0]
+    p1 = float(win_prob.iloc[0])
+    exacta = p[first == top1].groupby(second[first == top1]).sum().sort_values(ascending=False)
+    top2 = int(exacta.index[0])
+    p2_given_1 = float(exacta.iloc[0] / p1) if p1 > 0 else 0.0
+    focus = [b for b in find_focus_boats(before_info, cfg) if b in boats and b != top1]
+    info.update({"p1": round(p1, 3), "p2_given_1": round(p2_given_1, 3), "focus": focus[0] if focus else None})
+
     def main_obj(sum_prob, avg_ev, n):
         if not has_odds:
             return sum_prob - 0.01 * n
         return avg_ev * (sum_prob ** 0.5)
 
-    strong_candidate = win_prob.iloc[0] >= cfg["strong_win_prob"]
+    def cover_obj(sum_prob, avg_ev, n):
+        # 本線を広げるタイプは的中率重視（期待値も加味）
+        if not has_odds:
+            return sum_prob
+        return sum_prob * (avg_ev ** 0.5)
+
     main = None
-    if strong_candidate:
-        main = _search_formation(lookup, boats, ranked[:1], cfg["main_pts_strong"], set(), main_obj)
-    is_strong = bool(main and main["sum_prob"] / 100.0 >= cfg["strong_cover"])
-    if not is_strong:
+    if not focus and p1 >= cfg["solid_first_prob"]:
+        if p2_given_1 >= cfg["solid_second_prob"]:
+            # 1-2着固定（2着は本命1艇、3着を流す）
+            sub = {c: v for c, v in lookup.items() if c.startswith(f"{top1}-{top2}-")}
+            main = _search_formation(sub, boats, [top1], cfg["pts_solid12"], set(), main_obj)
+            if main:
+                info["type"] = "1・2着鉄板"
+        if main is None:
+            main = _search_formation(lookup, boats, [top1], cfg["pts_solid1"], set(), cover_obj)
+            if main:
+                info["type"] = "1着鉄板"
+    if main is None:
         main = _search_formation(lookup, boats, ranked[:2], cfg["main_pts"], set(), main_obj)
+        info["type"] = "通常"
     if main is None:  # 念のため点数条件を緩めて必ず出す
         main = _search_formation(lookup, boats, ranked[:2], (1, 12), set(), main_obj)
 
-    # --- 穴目: 本線と別の1着（別展開）。本線が圧倒的なら出さない ---
     ana = None
-    if main and has_odds and not is_strong:
-        alt_first = [b for b in ranked if b not in main["g1"]][:3]
+    if main and info["type"] == "通常":
+        ana = _best_ana_scenario(lookup, boats, main, ranked, before_info, focus, has_odds, cfg)
+        if ana:
+            info["scenario"] = ana["scenario"]
 
-        def ana_obj(sum_prob, avg_ev, n):
-            if avg_ev < cfg["ana_min_ev"]:
-                return None
-            return avg_ev * (sum_prob ** 0.3)
-
-        ana = _search_formation(lookup, boats, alt_first, cfg["ana_pts"], set(main["combos"]), ana_obj)
-
-    return main, ana, is_strong
+    make_comments(main, ana, info, before_info, names, boats)
+    return main, ana, info
 
 
 def formations_to_picks(ev_df: pd.DataFrame, main: dict | None, ana: dict | None) -> pd.DataFrame:
-    """ログ保存用: フォーメーションを1点ずつの行に展開"""
-    cat = {}
-    for form, name in [(main, "本線"), (ana, "穴目")]:
+    """ログ保存用: 買い方を1点ずつの行に展開（表記と展開予想も各行に持たせる）"""
+    cat, note, comment = {}, {}, {}
+    ana_name = f"穴目（{ana['scenario']}）" if ana and ana.get("scenario") else "穴目"
+    for form, name in [(main, "本線"), (ana, ana_name)]:
         if form:
             for c in form["combos"]:
-                cat.setdefault(c, name)
+                if c not in cat:
+                    cat[c] = name
+                    note[c] = form.get("notation", "")
+                    comment[c] = form.get("comment", "")
     picks = ev_df[ev_df["買い目"].isin(cat)].copy()
     picks["区分"] = picks["買い目"].map(cat)
+    picks["買い目表記"] = picks["買い目"].map(note)
+    picks["展開予想"] = picks["買い目"].map(comment)
     return picks.reset_index(drop=True)

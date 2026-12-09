@@ -128,6 +128,90 @@ st.markdown("""
 .nowrap-meta {
     white-space: nowrap;
 }
+.pick-card {
+    border: 2px solid #38bdf8;
+    border-radius: 16px;
+    overflow: hidden;
+    background: #ffffff;
+    box-shadow: 0 3px 10px rgba(0,0,0,0.07);
+    margin-bottom: 16px;
+}
+.pick-head {
+    background: linear-gradient(90deg, #0284c7 0%, #38bdf8 100%);
+    color: #ffffff;
+    font-weight: 900;
+    font-size: 18px;
+    text-align: center;
+    padding: 8px 12px;
+    letter-spacing: 2px;
+}
+.pick-row {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 14px 18px;
+    border-bottom: 1px dashed #cbd5e1;
+}
+.pick-row:last-child { border-bottom: none; }
+.pick-side {
+    width: 108px;
+    flex-shrink: 0;
+    text-align: center;
+}
+.pick-tag {
+    display: inline-block;
+    margin-top: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 800;
+    color: #ffffff;
+    white-space: nowrap;
+}
+.pick-main-col { flex: 1; min-width: 0; }
+.pick-comment {
+    background: #fef9c3;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 14px;
+    font-weight: 700;
+    color: #1e293b;
+    margin-bottom: 8px;
+}
+.pick-line {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+.pick-kind {
+    font-size: 13px;
+    font-weight: 800;
+    color: #475569;
+    margin-right: 10px;
+}
+.pick-sep {
+    font-size: 26px;
+    font-weight: 900;
+    color: #334155;
+    margin: 0 6px;
+}
+.boat-ball {
+    display: inline-block;
+    width: 38px;
+    height: 38px;
+    line-height: 34px;
+    border-radius: 50%;
+    text-align: center;
+    font-weight: 900;
+    font-size: 21px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.25);
+}
+.pick-meta {
+    font-size: 12px;
+    color: #64748b;
+    margin-top: 6px;
+}
 .hit-table {
     width: 100%;
     border-collapse: collapse;
@@ -326,26 +410,58 @@ def render_today_hit_races(day_logs: pd.DataFrame):
     )
     st.markdown(table_html, unsafe_allow_html=True)
 
+def _badges(digits: str) -> str:
+    return "".join(boat_badge_html(int(d)) for d in str(digits) if d in "123456")
+
 def render_formation_box(title: str, g1: list, g2: list, g3: list, n_pts: int, sum_prob: float, avg_ev: float,
-                         rec_time: str | None = None, is_main: bool = True):
+                         rec_time: str | None = None, is_main: bool = True,
+                         notation: str = "", comment: str = ""):
+    """買い目の表示。フォーメーションは1着/2着/3着の3段、折り返し・BOXは専用の表示。
+    下に展開予想（ひとこと）を出す。"""
     box_cls = "form-main" if is_main else "form-ana"
     tag_color = "#1d4ed8" if is_main else "#b45309"
-    notation = f"{''.join(map(str, g1))} - {''.join(map(str, g2))} - {''.join(map(str, g3))}"
+    if not notation:
+        notation = f"{''.join(map(str, g1))}-{''.join(map(str, g2))}-{''.join(map(str, g3))}"
     lock = "🔒 " if rec_time else ""
     time_html = f' ／ <span class="nowrap-meta">確定: <b>{rec_time}</b></span>' if rec_time else ""
-    b1_html = "".join(boat_badge_html(b) for b in g1)
-    b2_html = "".join(boat_badge_html(b) for b in g2)
-    b3_html = "".join(boat_badge_html(b) for b in g3)
+    shown = notation.replace("-", " - ").replace("=", " ＝ ")
+
+    if notation.endswith("BOX"):
+        body = (f'<div class="form-row"><div class="form-label">BOX</div><div>{_badges(notation[:-3])}</div></div>'
+                f'<div style="font-size:12px; color:#475569; margin:2px 4px 6px;">この艇の中で1〜3着の順番はどれでも的中</div>')
+    elif "=" in notation and notation.index("=") < notation.index("-"):
+        # 3=4-156 : 1・2着が裏表
+        ab, rest = notation.split("-", 1)
+        x, y = ab.split("=")
+        body = (f'<div class="form-row"><div class="form-label">1・2着</div><div>{_badges(x)} ＝ {_badges(y)}</div></div>'
+                f'<div class="form-row"><div class="form-label">3着</div><div>{_badges(rest)}</div></div>'
+                f'<div style="font-size:12px; color:#475569; margin:2px 4px 6px;">1着と2着は{x}・{y}のどちらが先でも的中</div>')
+    elif "=" in notation:
+        # 3-156=4 : 1着固定、2・3着が裏表
+        a1, rest = notation.split("-", 1)
+        others, axis = rest.split("=")
+        body = (f'<div class="form-row"><div class="form-label">1着</div><div>{_badges(a1)}</div></div>'
+                f'<div class="form-row"><div class="form-label">2・3着</div><div>{_badges(axis)} ＝ {_badges(others)}</div></div>'
+                f'<div style="font-size:12px; color:#475569; margin:2px 4px 6px;">{axis}号艇が2着でも3着でも的中（相手は{others}）</div>')
+    else:
+        p = notation.split("-")
+        body = "".join(
+            f'<div class="form-row"><div class="form-label">{lbl}</div><div>{_badges(d)}</div></div>'
+            for lbl, d in zip(["1着", "2着", "3着"], p)
+        )
+    comment_html = (
+        f'<div style="margin-top:10px; padding:10px 14px; background:#ffffff; border-radius:10px; '
+        f'border-left:5px solid {tag_color}; font-size:15px; font-weight:800; color:#0f172a;">'
+        f'🗣 展開予想：{comment}</div>'
+    ) if comment else ""
     panel_html = (
         f'<div class="form-box {box_cls}">'
         f'<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">'
-        f'<div style="font-size:18px; font-weight:900; color:{tag_color};">{lock}{title} 【{notation}】（計 {n_pts}点）</div>'
+        f'<div style="font-size:18px; font-weight:900; color:{tag_color};">{lock}{title} 【{shown}】（計 {n_pts}点）</div>'
         f'<div style="font-size:12px; font-weight:700; color:#334155;">'
         f'合成的中率: <b>{_round2(sum_prob):.2f}%</b> ／ 平均EV: <b>{_round2(avg_ev):.2f}</b>{time_html}'
         f'</div></div>'
-        f'<div class="form-row"><div class="form-label">1着</div><div>{b1_html}</div></div>'
-        f'<div class="form-row"><div class="form-label">2着</div><div>{b2_html}</div></div>'
-        f'<div class="form-row"><div class="form-label">3着</div><div>{b3_html}</div></div>'
+        f'{body}{comment_html}'
         f'</div>'
     )
     st.markdown(panel_html, unsafe_allow_html=True)
@@ -354,7 +470,7 @@ def render_no_ana_box():
     st.markdown(
         '<div class="form-box form-skip">'
         '<div style="font-size:18px; font-weight:900; margin-bottom:8px;">穴目フォーメーション 【なし】</div>'
-        '<div style="font-size:14px;">本線が圧倒的、または別展開に期待値の基準を満たす形がないため、本線に絞って勝負します。</div>'
+        '<div style="font-size:14px;">本線が硬いレース（1着、または1・2着が鉄板）なので、穴目は出さずに本線で勝負します。</div>'
         '</div>',
         unsafe_allow_html=True
     )
@@ -367,8 +483,16 @@ def _render_saved_group(title: str, group_df: pd.DataFrame, rec_time: str, is_ma
     g3 = sorted({int(c.split("-")[2]) for c in combos})
     probs = [_round2(p) for p in group_df["AI的中確率(%)"].tolist()]
     evs = [_round2(e) for e in group_df["期待値(EV)"].tolist()]
+    notation = _first_text(group_df, "買い目表記")
+    comment = _first_text(group_df, "展開予想")
     render_formation_box(title, g1, g2, g3, len(combos), sum(probs),
-                         sum(evs) / len(evs) if evs else 0.0, rec_time, is_main)
+                         sum(evs) / len(evs) if evs else 0.0, rec_time, is_main, notation, comment)
+
+def _first_text(df: pd.DataFrame, col: str) -> str:
+    if col not in df.columns:
+        return ""
+    vals = [str(v).strip() for v in df[col].tolist() if str(v).strip() not in ("", "nan", "None")]
+    return vals[0] if vals else ""
 
 def render_live_formations(main_form: dict, ana_form: dict | None):
     col_m, col_a = st.columns(2)
@@ -382,7 +506,66 @@ def render_live_formations(main_form: dict, ana_form: dict | None):
         else:
             render_no_ana_box()
 
-def render_locked_saved_picks(saved_df: pd.DataFrame):
+def boat_ball_html(boat_no: int) -> str:
+    c = BOAT_COLORS.get(int(boat_no), {"bg": "#eee", "fg": "#000", "border": "#ccc"})
+    return (f'<span class="boat-ball" style="background:{c["bg"]}; color:{c["fg"]}; '
+            f'border:2px solid {c["border"]};">{boat_no}</span>')
+
+def notation_line_html(notation: str) -> str:
+    """'1-23-2346' / '3-156=4' / '3=4-156' / '145BOX' を、丸い艇番を横一列に並べたHTMLにする"""
+    notation = str(notation).strip()
+    if notation.endswith("BOX"):
+        balls = "".join(boat_ball_html(int(d)) for d in notation[:-3] if d in "123456")
+        return balls + '<span class="pick-sep" style="font-size:18px;">BOX</span>'
+    out = []
+    for ch in notation:
+        if ch in "123456":
+            out.append(boat_ball_html(int(ch)))
+        elif ch == "-":
+            out.append('<span class="pick-sep">-</span>')
+        elif ch == "=":
+            out.append('<span class="pick-sep">＝</span>')
+    return "".join(out)
+
+def _group_notation(df: pd.DataFrame) -> str:
+    note = _first_text(df, "買い目表記")
+    if note:
+        return note
+    combos = [str(c) for c in df["買い目"].tolist()]
+    g1 = sorted({int(c.split("-")[0]) for c in combos})
+    g2 = sorted({int(c.split("-")[1]) for c in combos})
+    g3 = sorted({int(c.split("-")[2]) for c in combos})
+    return f"{''.join(map(str, g1))}-{''.join(map(str, g2))}-{''.join(map(str, g3))}"
+
+def _pick_row_html(label: str, color: str, df: pd.DataFrame | None, empty_text: str = "") -> str:
+    side = (f'<div class="pick-side">{get_mascot_svg(56)}'
+            f'<div><span class="pick-tag" style="background:{color};">{label}</span></div></div>')
+    if df is None or df.empty:
+        return (f'<div class="pick-row">{side}<div class="pick-main-col">'
+                f'<div class="pick-comment" style="background:#f1f5f9; color:#64748b;">{empty_text}</div>'
+                f'</div></div>')
+    notation = _group_notation(df)
+    comment = _first_text(df, "展開予想")
+    probs = [_round2(p) for p in df["AI的中確率(%)"].tolist()]
+    evs = [_round2(e) for e in df["期待値(EV)"].tolist()]
+    meta = (f'計{len(df)}点 ／ 合成的中率 {sum(probs):.1f}% ／ 平均EV {(sum(evs) / len(evs) if evs else 0):.2f}')
+    hint = ""
+    if notation.endswith("BOX"):
+        hint = "（順番はどれでも的中）"
+    elif "=" in notation and notation.index("=") < notation.index("-"):
+        x, y = notation.split("-", 1)[0].split("=")
+        hint = f"（1着・2着は{x}と{y}のどちらが先でも的中）"
+    elif "=" in notation:
+        axis = notation.split("=")[1]
+        hint = f"（{axis}号艇は2着でも3着でも的中）"
+    comment_html = f'<div class="pick-comment">{comment}</div>' if comment else ""
+    return (f'<div class="pick-row">{side}<div class="pick-main-col">{comment_html}'
+            f'<div class="pick-line"><span class="pick-kind">3連単</span>{notation_line_html(notation)}</div>'
+            f'<div class="pick-meta">{meta} {hint}</div>'
+            f'</div></div>')
+
+def render_locked_saved_picks(saved_df: pd.DataFrame, title: str = "AI予想"):
+    """1枚のカードに 本線／穴目 を上下に並べ、買い目は横一列で表示する"""
     if saved_df.empty:
         return
     rec_time = str(saved_df.iloc[0]["記録日時"])
@@ -390,17 +573,16 @@ def render_locked_saved_picks(saved_df: pd.DataFrame):
     cat_series = cat_series.replace("", "本線")
 
     main_df = saved_df[cat_series == "本線"]
-    ana_df = saved_df[cat_series.isin(["狙い目", "穴目"])]
+    is_ana = cat_series.str.startswith("穴目") | (cat_series == "狙い目")
+    ana_df = saved_df[is_ana]
+    ana_label = str(ana_df["区分"].iloc[0]) if not ana_df.empty else "穴目"
 
-    col_m, col_a = st.columns(2)
-    with col_m:
-        if not main_df.empty:
-            _render_saved_group("本線フォーメーション（確定ロック）", main_df, rec_time, True)
-    with col_a:
-        if not ana_df.empty:
-            _render_saved_group("穴目フォーメーション（確定ロック）", ana_df, rec_time, False)
-        else:
-            render_no_ana_box()
+    rows = _pick_row_html("本線", "#1d4ed8", main_df)
+    rows += _pick_row_html(ana_label, "#d97706", ana_df if not ana_df.empty else None,
+                           "穴目なし：本線が硬いレースなので本線で勝負！")
+    html = (f'<div class="pick-card"><div class="pick-head">{title}</div>{rows}'
+            f'<div class="pick-meta" style="text-align:right; padding:4px 14px 8px;">🔒 確定: {rec_time}</div></div>')
+    st.markdown(html, unsafe_allow_html=True)
 
 def style_racelist_df(df: pd.DataFrame):
     def color_boat_cell(val):
@@ -530,8 +712,17 @@ def build_race_result_table(day_logs: pd.DataFrame, day_results: pd.DataFrame, j
             main_txt, ana_txt, status, stake, ret = "予想なし", "－", "予想なし", 0, 0
         else:
             cat = sub["区分"].astype(str)
-            main_txt = _formation_notation(sub.loc[cat == "本線", "買い目"].astype(str).tolist())
-            ana_txt = _formation_notation(sub.loc[cat.isin(["穴目", "狙い目"]), "買い目"].astype(str).tolist())
+            main_sub = sub[cat == "本線"]
+            main_txt = _formation_notation(main_sub["買い目"].astype(str).tolist())
+            if _first_text(main_sub, "買い目表記"):
+                main_txt = f"{_first_text(main_sub, '買い目表記')}（{len(main_sub)}点）"
+            ana_mask = cat.str.startswith("穴目") | (cat == "狙い目")
+            ana_sub = sub[ana_mask]
+            ana_txt = _formation_notation(ana_sub["買い目"].astype(str).tolist())
+            if _first_text(ana_sub, "買い目表記"):
+                ana_txt = f"{_first_text(ana_sub, '買い目表記')}（{len(ana_sub)}点）"
+            if ana_mask.any():
+                ana_txt = cat[ana_mask].iloc[0].replace("穴目", "") + " " + ana_txt
             stake = int(sub["投資額"].sum())
             ret = int(sub["払戻金"].sum())
             if not combo:
@@ -541,7 +732,7 @@ def build_race_result_table(day_logs: pd.DataFrame, day_results: pd.DataFrame, j
                 if hit.empty:
                     status = "❌ 不的中"
                 else:
-                    kind = "穴目" if str(hit["区分"].iloc[0]) in ["穴目", "狙い目"] else "本線"
+                    kind = "穴目" if str(hit["区分"].iloc[0]).startswith(("穴目", "狙い目")) else "本線"
                     status = f"🎯 {kind}的中"
 
         rows.append({
@@ -572,10 +763,12 @@ with st.sidebar:
     st.caption(f"記録は{LOG_TTL}秒ごとに自動で読み直します。")
     st.header("公式AI基準ルール（固定）")
     st.markdown(f"""
-- **本線フォーメーション:** 通常 {BET_CONFIG['main_pts'][0]}〜{BET_CONFIG['main_pts'][1]}点（1着は上位2艇まで）
-- **本線が圧倒的なとき:** 本線を {BET_CONFIG['main_pts_strong'][0]}〜{BET_CONFIG['main_pts_strong'][1]}点に絞り、穴目は出さない
-- **圧倒的の基準:** 1着本命の確率 {BET_CONFIG['strong_win_prob']*100:.0f}%以上 かつ 本線の合成的中率 {BET_CONFIG['strong_cover']*100:.0f}%以上
-- **穴目フォーメーション:** {BET_CONFIG['ana_pts'][0]}〜{BET_CONFIG['ana_pts'][1]}点（本線と別の1着・期待値重視）
+- **1・2着とも硬い:** 1着本命{BET_CONFIG['solid_first_prob']*100:.0f}%以上 かつ 2着本命{BET_CONFIG['solid_second_prob']*100:.0f}%以上 → 1-2着固定で {BET_CONFIG['pts_solid12'][0]}〜{BET_CONFIG['pts_solid12'][1]}点、穴目なし
+- **1着だけ硬い:** 1着固定で本線 {BET_CONFIG['pts_solid1'][0]}〜{BET_CONFIG['pts_solid1'][1]}点、穴目なし
+- **それ以外:** 本線 {BET_CONFIG['main_pts'][0]}〜{BET_CONFIG['main_pts'][1]}点 ＋ 穴目 {BET_CONFIG['ana_pts'][0]}〜{BET_CONFIG['ana_pts'][1]}点
+- **穴目:** 差し・まくり・まくり差し・カドまくり・2-3攻め流れBOX・外の伸び（チルト跳ね）・総合 の展開をすべて比べ、的中率×期待値が最も良い展開を採用（チルト跳ねの外枠がいれば本線が硬くても穴目を出す）
+- **買い方:** フォーメーション（例 1-23-234）・折り返し（例 3-156＝4、3＝4-156）・BOX を比べて最も良い形を採用。2着（1着）に複数入れた艇は必ず3着にも入れる
+- **展開予想:** 買い目の下に決まり手入りのひとことを表示
 - **全レース必ず予想を出します（見送りなし）**
 - **1点あたり投資額:** {BET_CONFIG['bet_unit']}円
 - **公開タイミング:** 締切12分前ごろ
@@ -615,8 +808,7 @@ with tab1:
     dl_txt = f"（締切 {deadline_dt:%H:%M}）" if deadline_dt else ""
 
     if not existing_df.empty:
-        render_mascot(f"{selected_jcd.split(':')[1]} {rno}R{dl_txt} の公式買い目だよ！")
-        render_locked_saved_picks(existing_df)
+        render_locked_saved_picks(existing_df, f"{selected_jcd.split(':')[1]} {rno}R AI予想{dl_txt}")
     elif deadline_dt is not None and now_jst() < deadline_dt:
         st.info(f"予想を作成中です{dl_txt}。締切12分前ごろに公開されます。公開後は左の「最新の記録に更新」を押すと表示されます。")
     else:

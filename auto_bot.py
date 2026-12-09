@@ -173,13 +173,17 @@ def run_auto_bot(max_diff_min: float = 13.0, min_diff_min: float = 1.0, force_te
                     print("     3連単オッズ未取得 → AI確率のみでフォーメーションを作成")
 
                 ev_df = predict_trifecta_ev(model_bundle, race["boats"], before, odds_map, jcd_pad)
-                main_form, ana_form, is_strong = build_formations(ev_df, BET_CONFIG)
+                names = dict(zip(race["boats"]["枠番"].astype(int), race["boats"]["選手名"].astype(str)))
+                main_form, ana_form, info = build_formations(ev_df, BET_CONFIG, before_info=before, names=names)
                 if not main_form:
                     print("     フォーメーションを作成できませんでした")
                     continue
                 picks_df = formations_to_picks(ev_df, main_form, ana_form)
-                print(f"     本線 {main_form['count']}点" + ("（本線が圧倒的→穴目なし）" if is_strong else "")
-                      + (f" / 穴目 {ana_form['count']}点" if ana_form else ""))
+                print(f"     [{info['type']}] 1着本命{info['p1']*100:.0f}% / 2着本命{info['p2_given_1']*100:.0f}%"
+                      + (f" / 注目艇{info['focus']}号艇(チルト跳ね)" if info['focus'] else ""))
+                print(f"     本線 {main_form['notation']}（{main_form['count']}点）: {main_form.get('comment', '')}")
+                if ana_form:
+                    print(f"     穴目 {ana_form['notation']}（{ana_form['count']}点・{ana_form.get('scenario', '')}）: {ana_form.get('comment', '')}")
                 saved = save_predictions(
                     hd=hd,
                     jcd=jcd_pad,

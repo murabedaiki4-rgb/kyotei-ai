@@ -20,7 +20,8 @@ _WS_CACHE: dict = {}
 COLUMNS = [
     "記録日時", "hd", "jcd", "競艇場", "rno",
     "区分", "買い目", "AI的中確率(%)", "直前オッズ", "期待値(EV)",
-    "投資額", "確定済", "着順結果", "的中", "払戻金"
+    "投資額", "確定済", "着順結果", "的中", "払戻金",
+    "買い目表記", "展開予想",
 ]
 
 SCOPES = [
@@ -133,6 +134,8 @@ def _read_all_df(ws=None) -> pd.DataFrame:
     df["払戻金"] = df["払戻金"].apply(lambda x: _to_int(x, 0))
     df["確定済"] = df["確定済"].astype(str).str.strip().str.upper().isin(["TRUE", "1", "YES"])
     df["的中"] = df["的中"].astype(str).str.strip().str.upper().isin(["TRUE", "1", "YES"])
+    for c in ["買い目表記", "展開予想"]:
+        df[c] = df[c].astype(str).fillna("")
     df.attrs["sheet_header"] = sheet_header
     return df
 
@@ -253,6 +256,18 @@ def get_existing_prediction(hd: str, jcd: str, rno: int, df: pd.DataFrame | None
     sub = df[(df["hd"] == str(hd)) & (df["jcd"] == jcd_pad) & (df["rno"] == int(rno))]
     return sub.copy()
 
+def _ensure_header(ws) -> list:
+    """シートの見出しに新しい列（買い目表記・展開予想など）が無ければ右端に足す"""
+    header = [str(h).strip() for h in ws.row_values(1)]
+    missing = [c for c in COLUMNS if c not in header]
+    if missing:
+        header = header + missing
+        if ws.col_count < len(header):
+            ws.add_cols(len(header) - ws.col_count)
+        ws.update(range_name="A1", values=[header], value_input_option="RAW")
+    return header
+
+
 def save_predictions(
     hd: str,
     jcd: str,
@@ -274,29 +289,34 @@ def save_predictions(
         if exists_mask.any():
             if not force_overwrite:
                 return False
-            df = df[~exists_mask].copy()
+            # 上書きはシート全体の書き直しが必要になるので使わない（記録が消える危険があるため）
+            return False
 
+    header = _ensure_header(ws)
     now_str = datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S")
     new_rows = []
     for _, row in picks_df.iterrows():
         category = str(row["区分"]).strip() if "区分" in row and str(row["区分"]).strip() else "本線"
-        new_rows.append([
-            now_str,
-            str(hd),
-            jcd_pad,
-            venue_name,
-            int(rno),
-            category,
-            str(row["買い目"]).strip(),
-            _to_float2(row["AI的中確率(%)"], 0.0),
-            _to_float2(row["直前オッズ"], 0.0),
-            _to_float2(row["期待値(EV)"], 0.0),
-            _to_int(bet_unit, 100),
-            "FALSE",
-            "",
-            "FALSE",
-            0
-        ])
+        rec = {
+            "記録日時": now_str,
+            "hd": str(hd),
+            "jcd": jcd_pad,
+            "競艇場": venue_name,
+            "rno": int(rno),
+            "区分": category,
+            "買い目": str(row["買い目"]).strip(),
+            "AI的中確率(%)": _to_float2(row["AI的中確率(%)"], 0.0),
+            "直前オッズ": _to_float2(row["直前オッズ"], 0.0),
+            "期待値(EV)": _to_float2(row["期待値(EV)"], 0.0),
+            "投資額": _to_int(bet_unit, 100),
+            "確定済": "FALSE",
+            "着順結果": "",
+            "的中": "FALSE",
+            "払戻金": 0,
+            "買い目表記": str(row.get("買い目表記", "") or ""),
+            "展開予想": str(row.get("展開予想", "") or ""),
+        }
+        new_rows.append([rec.get(h, "") for h in header])
 
     ws.append_rows(new_rows, value_input_option="RAW")
     return True
