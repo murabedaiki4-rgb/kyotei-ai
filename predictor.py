@@ -39,10 +39,12 @@ BET_CONFIG = {
     "nerai_min_ev": 1.15,         # 平均期待値がこれ以上
     "nerai_min_prob": 0.10,       # 合成的中率がこれ以上
     "nerai_min_odds": 15.0,       # 買い目の平均オッズがこれ以上
-    # --- 自分ルール①: 1の逃げ ＋ 人気薄の5・6号艇が3着（1-234-56）→ 穴目・狙い目 ---
+    # --- 自分ルール①: 1の逃げ ＋ 人気薄の5・6号艇が3着 → 本線は 1-234-56 の6点だけ（1頭はほかに買わない）---
     "outer3_min_p1": 0.50,        # 1号艇の1着確率（AI）がこれ以上なら「逃げ優勢」
-    "outer3_ratio": 1.25,         # 1-x-5(6) の確率がモデル÷オッズでこの倍率以上なら「人気薄なのにデータ的には来る」
-    "outer3_min_prob": 0.03,      # 1-x-5(6) のモデル確率の合計がこれ以上
+    "outer3_ratio": 1.25,         # 1-234-56 の6点の確率が、モデル÷オッズでこの倍率以上なら「人気薄なのにデータ的には来る」
+    "outer3_min_prob": 0.06,      # 1-234-56 の6点のモデル確率の合計がこれ以上
+    "outer3_each_ratio": 1.0,     # 5号艇・6号艇それぞれも、モデル÷オッズがこれ以上（片方だけ売れすぎは除く）
+    "outer3_other_head_min": 0.20,  # 1以外の艇の1着確率がこれ以上なら、その艇が頭の穴目も買う
     # --- 自分ルール②: 1-2が圧倒的人気、2-1も同じくらい売れている → 本線を 1-全-2 と 2-1-全 の2行に ---
     "sashi_min_share": 0.15,      # 1-2（2連単）の市場確率がこれ以上で、しかも全2連単で1番人気
     "sashi_ratio": 0.60,          # 2-1 の市場確率が 1-2 の0.6〜1/0.6倍なら「同じくらい売れている」
@@ -364,7 +366,9 @@ def make_comments(main: dict | None, ana: dict | None, info: dict, before_info: 
     if main:
         firsts = main["g1"]
         a = firsts[0] if len(firsts) == 1 else None
-        if main.get("kind") == "sashi_ura":
+        if main.get("kind") == "outer3":
+            main["comment"] = f"{nm(1)}の逃げ！2着は2・3・4号艇、人気薄の5・6号艇が3着に粘る"
+        elif main.get("kind") == "sashi_ura":
             main["comment"] = (f"1-2が売れすぎ！{nm(1)}の逃げなら{nm(2)}は3着まで、"
                                f"{nm(2)}の差しが決まる2-1も本線で押さえる")
         elif info.get("type") == "1・2着鉄板":
@@ -388,10 +392,7 @@ def make_comments(main: dict | None, ana: dict | None, info: dict, before_info: 
         sc = ana.get("scenario", "")
         f = ana.get("first")
         r = ana.get("req")
-        if sc == "外残り":
-            th = "・".join(str(b) for b in ana.get("thirds", []))
-            ana["comment"] = f"{nm(1)}の逃げ！人気薄の{th}号艇が3着に粘る展開"
-        elif sc == "攻め流れBOX":
+        if sc == "攻め流れBOX":
             ana["comment"] = "2・3コースが攻めて流れる展開！残った1・4・5コースで決着の波乱"
         elif f is None:
             fs = sorted(ana["g1"], key=lambda b: course_of.get(b, b))
@@ -478,37 +479,30 @@ def _rule_sashi_ura(ev_df, lookup, boats, has_odds, cfg) -> dict | None:
     return f
 
 
-def _rule_outer3(ev_df, lookup, boats, exclude, has_odds, cfg) -> dict | None:
+def _rule_outer3(ev_df, lookup, boats, has_odds, cfg) -> dict | None:
     """自分ルール①: 1の逃げが優勢で、5・6号艇は人気薄なのにデータ的には3着に来そうなとき
-    → 1-234-56（条件を満たした艇だけ3着に置く）を穴目・狙い目の候補にする"""
-    if not has_odds or 1 not in boats:
+    → 本線を 1-234-56 の6点ちょうどにする（形は崩さない・1頭はこれ以外買わない）"""
+    if not has_odds or any(b not in boats for b in range(1, 7)):
         return None
     p = ev_df["AI的中確率(%)"] / 100.0
     first = ev_df["買い目"].str.split("-").str[0].astype(int)
-    p1 = float(p[first == 1].sum())
-    if p1 < cfg["outer3_min_p1"]:
+    if float(p[first == 1].sum()) < cfg["outer3_min_p1"]:
         return None
-    mids = [b for b in (2, 3, 4) if b in boats]
+    combos = [f"1-{m}-{t}" for m in (2, 3, 4) for t in (5, 6)]
+    if any(c not in lookup for c in combos):
+        return None
     pm = dict(zip(ev_df["買い目"], ev_df["モデル確率(%)"] / 100.0))
     qm = dict(zip(ev_df["買い目"], ev_df["市場確率(%)"] / 100.0))
-    thirds, ratios = [], {}
-    for b in (5, 6):
-        if b not in boats:
-            continue
-        cs = [f"1-{m}-{b}" for m in mids]
-        mp, mq = sum(pm.get(c, 0.0) for c in cs), sum(qm.get(c, 0.0) for c in cs)
-        if mq > 0 and mp >= cfg["outer3_min_prob"] and mp / mq >= cfg["outer3_ratio"]:
-            thirds.append(b)
-            ratios[b] = round(mp / mq, 2)
-    if not thirds:
+    mp, mq = sum(pm.get(c, 0.0) for c in combos), sum(qm.get(c, 0.0) for c in combos)
+    if mq <= 0 or mp < cfg["outer3_min_prob"] or mp / mq < cfg["outer3_ratio"]:
         return None
-    combos = [f"1-{m}-{t}" for m in mids for t in thirds if f"1-{m}-{t}" in lookup and f"1-{m}-{t}" not in exclude]
-    if len(combos) < 2:
-        return None
-    f = _form_from_combos(combos, lookup, kind="outer3")
-    used = sorted({int(c.split("-")[2]) for c in combos})
-    f.update({"scenario": "外残り", "first": 1, "req": None, "thirds": used,
-              "ratios": {b: r for b, r in ratios.items() if b in used}})
+    for t in (5, 6):
+        cs = [c for c in combos if c.endswith(f"-{t}")]
+        a, b = sum(pm.get(c, 0.0) for c in cs), sum(qm.get(c, 0.0) for c in cs)
+        if b <= 0 or a / b < cfg["outer3_each_ratio"]:
+            return None
+    f = _form_from_combos(combos, lookup, notation="1-234-56", kind="outer3")
+    f["ratio"] = round(mp / mq, 2)
     return f
 
 
@@ -561,8 +555,14 @@ def build_formations(ev_df: pd.DataFrame, cfg: dict = BET_CONFIG,
         return sum_prob * (avg_ev ** 0.5)
 
     main = None
+    # 自分ルール①: 1の逃げ優勢＋人気薄の5・6号艇が3着に来そう → 本線は 1-234-56 の6点だけ
+    outer3 = _rule_outer3(ev_df, lookup, boats, has_odds, cfg)
+    if outer3:
+        main = outer3
+        info["type"] = "1-234-56"
+        info["outer3"] = outer3["ratio"]
     # 自分ルール②: 1-2が圧倒的人気で 2-1 も売れている → 本線は 1-全-2 と 2-1-全 の2行
-    sashi = _rule_sashi_ura(ev_df, lookup, boats, has_odds, cfg)
+    sashi = _rule_sashi_ura(ev_df, lookup, boats, has_odds, cfg) if main is None else None
     if sashi:
         main = sashi
         info["type"] = "2差し警戒"
@@ -586,13 +586,17 @@ def build_formations(ev_df: pd.DataFrame, cfg: dict = BET_CONFIG,
     ana = None
     if main and info["type"] in ("通常", "2差し警戒"):
         ana = _best_ana_scenario(lookup, boats, main, ranked, before_info, focus, has_odds, cfg)
-    # 自分ルール①: 1の逃げ優勢＋人気薄の5・6号艇が3着に来そう → 1-234-56 を穴目・狙い目に
-    #   （本線が硬いレースでも出す。ほかの穴目展開より優先）
-    if main:
-        outer3 = _rule_outer3(ev_df, lookup, boats, set(main["combos"]), has_odds, cfg)
-        if outer3:
-            ana = outer3
-            info["outer3"] = outer3["ratios"]
+    elif main and info["type"] == "1-234-56":
+        # 基本は1-234-56だけ。1以外で1着の確率が高い艇がいるときだけ、その艇が頭の穴目を足す（1頭は買わない）
+        strong = [b for b in ranked if b != 1 and float(win_prob.get(b, 0.0)) >= cfg["outer3_other_head_min"]][:2]
+        if strong:
+            def ana_obj(sum_prob, avg_ev, n):
+                if has_odds and avg_ev < cfg["ana_min_ev"]:
+                    return None
+                return (avg_ev if has_odds else 1.0) * (sum_prob ** 0.3)
+            f = _search_formation(lookup, boats, strong, cfg["ana_pts"], set(main["combos"]), ana_obj)
+            if f:
+                ana = dict(f, scenario="総合", first=f["g1"][0] if len(f["g1"]) == 1 else None, req=None)
     if main:
         if ana:
             info["scenario"] = ana["scenario"]
