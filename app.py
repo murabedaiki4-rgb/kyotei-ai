@@ -212,6 +212,27 @@ st.markdown("""
     color: #64748b;
     margin-top: 6px;
 }
+.pick-line { flex-wrap: nowrap; }
+@media (max-width: 640px) {
+    .pick-head { font-size: 15px; letter-spacing: 0; padding: 6px 8px; }
+    .pick-row { flex-direction: column; align-items: stretch; gap: 6px; padding: 10px 10px; }
+    .pick-side { width: auto; text-align: left; }
+    .pick-side svg { display: none; }
+    .pick-tag { margin-top: 0; }
+    .pick-comment { font-size: 13px; padding: 5px 8px; margin-bottom: 6px; }
+    .pick-line { gap: 2px; flex-wrap: nowrap; }
+    .pick-kind { display: block; width: 100%; margin: 0 0 2px; font-size: 12px; }
+    .pick-line-wrap { display: block; }
+    .boat-ball {
+        width: min(30px, 6vw);
+        height: min(30px, 6vw);
+        line-height: calc(min(30px, 6vw) - 4px);
+        font-size: min(17px, 3.7vw);
+        border-width: 1.5px !important;
+    }
+    .pick-sep { font-size: min(20px, 5vw); margin: 0 2px; }
+    .pick-meta { font-size: 11px; }
+}
 .hit-table {
     width: 100%;
     border-collapse: collapse;
@@ -560,7 +581,8 @@ def _pick_row_html(label: str, color: str, df: pd.DataFrame | None, empty_text: 
         hint = f"（{axis}号艇は2着でも3着でも的中）"
     comment_html = f'<div class="pick-comment">{comment}</div>' if comment else ""
     return (f'<div class="pick-row">{side}<div class="pick-main-col">{comment_html}'
-            f'<div class="pick-line"><span class="pick-kind">3連単</span>{notation_line_html(notation)}</div>'
+            f'<div class="pick-line-wrap"><span class="pick-kind">3連単</span>'
+            f'<div class="pick-line" style="display:inline-flex; vertical-align:middle;">{notation_line_html(notation)}</div></div>'
             f'<div class="pick-meta">{meta} {hint}</div>'
             f'</div></div>')
 
