@@ -622,10 +622,10 @@ def render_boat_info(boats: list):
         if rank == 1:
             ex_txt = f'<span class="info-good">{ex_txt}</span>'
         wins, starts = int(b.get("外1着") or 0), int(b.get("外出走") or 0)
-        outer_txt = f"{wins}/{starts}" if starts else "-"
+        outer_txt = f"{wins}勝／{starts}走（{wins / starts * 100:.0f}%）" if starts else "-"
         if wins >= 1:
             outer_txt = f'<span class="info-good">{outer_txt}</span>'
-        name = str(b.get("選手", "")).split()[0] if b.get("選手") else ""
+        name = " ".join(str(b.get("選手", "")).replace("\u3000", " ").split())
         win = b.get("勝率")
         mot = b.get("モーター")
         rows.append(
@@ -637,10 +637,10 @@ def render_boat_info(boats: list):
     html = (
         "<div class='info-wrap'><table class='info-table'><thead><tr>"
         "<th>進入</th><th>艇</th><th>選手</th><th>級</th><th>展示タイム</th><th>チルト</th>"
-        "<th>外1着/出走</th><th>全国勝率</th><th>モーター</th>"
+        "<th>外コース成績<br>（4〜6コース）</th><th>全国勝率</th><th>モーター</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
         "<div style='font-size:11px; color:#64748b; margin:-10px 0 14px;'>"
-        "進入は展示航走のもの。外1着/出走＝過去の結果で4〜6コースから出たときの1着回数／出走回数。"
+        "進入は展示航走のもの。外コース成績＝過去約4か月の結果で、4〜6コースから出走した回数と、そのうちの1着回数（勝率）。"
         "緑＝展示タイム1位・外から1着実績あり、赤＝チルト3度</div>"
     )
     st.markdown(html, unsafe_allow_html=True)
