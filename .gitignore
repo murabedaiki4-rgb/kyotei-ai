@@ -7,3 +7,5 @@ auto_bot.lock
 race_history.csv
 schedule_cache/
 racer_stats/
+odds_cache/
+backtest_result.csv

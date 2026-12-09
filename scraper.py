@@ -145,10 +145,23 @@ def get_beforeinfo(hd: str, jcd: str, rno: int) -> dict:
                 ex_data[idx]["チルト"] = float(val)
                 break
 
-    course_rows = soup.select("table.is-w495 tbody tr")
+    # スタート展示（右側の表）。上から順に 1コース→6コース で、各行に「艇番」と「展示ST」がある。
+    # 旧版は table.is-w495 を探していたが、実際のページの表とクラス名が合わず、
+    # 1つも見つからないまま「展示進入＝枠番」になっていた（前付け・大外出が反映されない）。
+    # 艇番の入った箱（div.table1_boatImage1）をページ上の順番どおりに拾い、その順番をコースとする。
+    course_rows = soup.select("div.table1_boatImage1")
+    if not course_rows:
+        course_rows = soup.select("table.is-w495 tbody tr")
+    if not course_rows and any(re.match(r"^[67]\.\d{2}$", td.get_text(strip=True)) for td in soup.select("td")):
+        print("  [警告] スタート展示の進入が読み取れませんでした（枠なり扱い）")
+    seen_boats = set()
     for course_idx, tr in enumerate(course_rows[:6], start=1):
         boat_el = tr.select_one("span.table1_boatImage1Number")
         st_el = tr.select_one("span.table1_boatImage1Time")
+        if boat_el and boat_el.get_text(strip=True).isdigit():
+            if int(boat_el.get_text(strip=True)) in seen_boats:
+                continue
+            seen_boats.add(int(boat_el.get_text(strip=True)))
         if boat_el and boat_el.get_text(strip=True).isdigit():
             b_no = int(boat_el.get_text(strip=True))
             if b_no in ex_data:

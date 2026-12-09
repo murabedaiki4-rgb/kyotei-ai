@@ -26,10 +26,13 @@ BET_CONFIG = {
     "solid_second_prob": 0.45,    # 本命が1着のとき、2着本命の確率がこれ以上なら「2着も硬い」
     # --- タイプ別の点数 ---
     "pts_solid12": (2, 4),        # 1・2着とも硬い → 1-2着固定で絞る（穴目なし）
-    "pts_solid1": (6, 10),        # 1着だけ硬い → 1着固定で本線を広げる（穴目なし）
+    "solid1_obj": "cover",         # 1着鉄板の本線の選び方: main＝確率と期待値を同じくらい / cover＝的中率重視 / all＝1-全-全
+    "pts_solid1": (8, 12),        # 1着だけ硬い → 1着固定で2・3着を広げる（全部100円）。検証: 6点76.8%→8〜12点90.4%、1-全-全74.5%
     "main_pts": (4, 8),           # それ以外の本線
-    "ana_pts": (3, 6),            # 穴目
-    "ana_min_ev": 0.0,            # 穴目の最低平均期待値（0なら必ず出す）
+    "ana_enabled": False,         # 穴目を出すか（検証で回収率16〜50%と大きく負けたため停止中。狙い目は出す）
+    "ana_pts": (2, 4),            # 穴目（1着は1艇固定・4点まで）
+    "ana_min_ev": 1.0,            # 穴目の最低平均期待値（これに届く良い穴目がなければ穴目は出さない）
+    "nerai_pts": (3, 8),          # 狙い目（条件を満たすときだけ。穴目より点数を多めにできる）
     # --- 穴目の注目艇（伸び型の外枠） ---
     "tilt_threshold": 3.0,        # 今回のチルトがこれ以上（チルト3度）で…
     "outer_course_min": 4,        # …展示進入がこのコース以降で…
@@ -64,7 +67,8 @@ def allocate_stakes(picks: pd.DataFrame, cfg: dict = BET_CONFIG) -> pd.Series:
        当たりやすい（AI的中確率が高い）ものから100円ずつ足す。足すと合計も増えるので、
        全部がプラスになるか、上限（race_budget）に届くまで繰り返す
     3) 予算が残れば、期待値が stake_ev_min 以上の買い目に、どれが当たってもプラスのままの範囲で100円ずつ足す
-    オッズが安い買い目ばかりで、上限の中では全部をプラスにできないレースもある（その分はUIで警告する）"""
+    穴目・狙い目はオッズが高いので常に100円。配分を変えるのは本線だけ（トリガミの判定も本線の買い目で行う）
+    オッズが安い買い目ばかりで、上限の中では全部をプラスにできないレースもある"""
     unit = int(cfg["bet_unit"])
     n = len(picks)
     if n == 0:
@@ -73,6 +77,11 @@ def allocate_stakes(picks: pd.DataFrame, cfg: dict = BET_CONFIG) -> pd.Series:
     probs = [float(x or 0) for x in picks["AI的中確率(%)"].tolist()]
     evs = [float(x or 0) for x in picks["期待値(EV)"].tolist()]
     st_ = [unit] * n
+    cats = picks["区分"].astype(str).tolist() if "区分" in picks.columns else ["本線"] * n
+    if "レースタイプ" in picks.columns and picks["レースタイプ"].astype(str).isin(["1-234-56", "1着鉄板"]).any():
+        # 1-234-56 と 1着鉄板 のレースは全部100円（検証で、配分すると回収率が下がったため）
+        return pd.Series(st_, index=picks.index)
+    adj = [k for k in range(n) if cats[k] == "本線"]  # 金額を動かすのは本線だけ
     if not all(o > 0 for o in odds):  # オッズが取れていないときは全部100円
         return pd.Series(st_, index=picks.index)
     budget = max(int(cfg["race_budget"]), n * unit)
@@ -85,7 +94,7 @@ def allocate_stakes(picks: pd.DataFrame, cfg: dict = BET_CONFIG) -> pd.Series:
     # 2) トリガミ解消
     while True:
         total = sum(st_)
-        bad = [k for k in range(n) if gami(k, total) and st_[k] + unit <= cap]
+        bad = [k for k in adj if gami(k, total) and st_[k] + unit <= cap]
         if not bad or total + unit > budget:
             break
         k = max(bad, key=lambda x: probs[x])
@@ -93,13 +102,13 @@ def allocate_stakes(picks: pd.DataFrame, cfg: dict = BET_CONFIG) -> pd.Series:
 
     # 3) 余った予算で期待値の高い買い目を厚く（全部プラスのまま）
     total = sum(st_)
-    if not any(gami(k, total) for k in range(n)):
+    if not any(gami(k, total) for k in adj):
         while total + unit <= budget:
-            cands = [k for k in range(n) if evs[k] >= cfg["stake_ev_min"] and st_[k] + unit <= cap]
+            cands = [k for k in adj if evs[k] >= cfg["stake_ev_min"] and st_[k] + unit <= cap]
             ok = []
             for k in cands:
                 st_[k] += unit
-                if not any(gami(x, total + unit) for x in range(n)):
+                if not any(gami(x, total + unit) for x in adj):
                     ok.append(k)
                 st_[k] -= unit
             if not ok:
@@ -281,26 +290,48 @@ def _course_map(before_info: dict | None, boats: list) -> dict[int, int]:
 
 
 def _best_ana_scenario(lookup, boats, main, ranked, before_info, focus, has_odds, cfg) -> dict | None:
-    """差し・まくり・まくり差し・カドまくり・攻め流れBOX・外の伸び・総合 の各展開を作って比べ、
-    「的中率 × 期待値」が最も良い展開を穴目にする"""
+    """差し・まくり・まくり差し・カドまくり・攻め流れBOX・外の伸び・総合 の各展開を作って比べる。
+    ・狙い目: 平均期待値・合成的中率・平均オッズの条件を満たす買い方（3〜8点、1着2艇やBOXも可）。あればこちらを優先
+    ・穴目  : 1着1艇固定・4点まで、平均期待値が ana_min_ev 以上のものだけ
+    どちらの条件にも届かなければ None（良い穴目がないレースでは出さない）"""
+    if not has_odds:
+        return None
     c = _course_map(before_info, boats)
     exclude = set(main["combos"])
 
-    def obj(bonus=1.0):
+    def obj_ana(bonus=1.0):
         def f(sum_prob, avg_ev, n):
-            if has_odds and avg_ev < cfg["ana_min_ev"]:
+            if avg_ev < cfg["ana_min_ev"]:
                 return None
-            return bonus * (avg_ev if has_odds else 1.0) * (sum_prob ** 0.3)
+            return bonus * avg_ev * (sum_prob ** 0.3)
         return f
 
-    cands = []
+    def obj_nerai(bonus=1.0):
+        def f(sum_prob, avg_ev, n):
+            if avg_ev < cfg["nerai_min_ev"] or sum_prob < cfg["nerai_min_prob"]:
+                return None
+            return bonus * avg_ev * (sum_prob ** 0.3)
+        return f
+
+    def avg_odds(combos):
+        vals = [lookup[x][1] for x in combos if lookup[x][1] > 0]
+        return sum(vals) / len(vals) if vals else 0.0
+
+    nerai, ana = [], []
+
     def add(name, g1, req=None, bonus=1.0):
-        if any(b is None for b in g1) or (req and any(b is None for b in req)):
+        if not g1 or any(b is None for b in g1) or (req and any(b is None for b in req)):
             return
-        f = _search_formation(lookup, boats, g1, cfg["ana_pts"], exclude, obj(bonus), set(req) if req else None)
-        if f:
+        rq = set(req) if req else None
+        f = _search_formation(lookup, boats, g1, cfg["nerai_pts"], exclude, obj_nerai(bonus), rq)
+        if f and avg_odds(f["combos"]) >= cfg["nerai_min_odds"]:
             f = dict(f, first=g1[0] if len(g1) == 1 else None, req=req[0] if req else None)
-            cands.append((obj(bonus)(f["sum_prob"] / 100, f["avg_ev"], f["count"]), name, f))
+            nerai.append((obj_nerai(bonus)(f["sum_prob"] / 100, f["avg_ev"], f["count"]), name, f))
+        for a in g1:  # 穴目は1着1艇固定
+            f = _search_formation(lookup, boats, [a], cfg["ana_pts"], exclude, obj_ana(bonus), rq)
+            if f:
+                f = dict(f, first=a, req=req[0] if req else None)
+                ana.append((obj_ana(bonus)(f["sum_prob"] / 100, f["avg_ev"], f["count"]), name, f))
 
     add("差し", [c.get(2)], [c.get(1)])
     add("まくり", [c.get(3)], [c.get(4)])
@@ -312,27 +343,28 @@ def _best_ana_scenario(lookup, boats, main, ranked, before_info, focus, has_odds
     alt_first = [b for b in ranked if b not in main["g1"]][:3]
     add("総合", alt_first)
 
-    # 2・3コースが攻めて流れる → 1・4・5コースのBOX
+    # 2・3コースが攻めて流れる → 1・4・5コースのBOX（1着が複数なので狙い目のときだけ）
     box = [c.get(1), c.get(4), c.get(5)]
     if all(b is not None for b in box):
         combos = [f"{x}-{y}-{z}" for x in box for y in box for z in box if len({x, y, z}) == 3]
         if all(cb in lookup and cb not in exclude for cb in combos):
             probs = [lookup[cb][0] for cb in combos]
             avg_ev = sum(lookup[cb][0] * lookup[cb][1] for cb in combos) / len(combos)
-            sc = obj()(sum(probs), avg_ev, len(combos))
-            if sc is not None:
+            sc = obj_nerai()(sum(probs), avg_ev, len(combos))
+            if sc is not None and avg_odds(combos) >= cfg["nerai_min_odds"]:
                 g = sorted(box)
-                cands.append((sc, "攻め流れBOX", {
+                nerai.append((sc, "攻め流れBOX", {
                     "g1": g, "g2": g, "g3": g, "combos": combos, "count": len(combos),
                     "kind": "box", "notation": f"{_j(g)}BOX",
                     "sum_prob": round(sum(probs) * 100, 2), "avg_ev": round(avg_ev, 2)}))
 
-    if not cands:
+    if not cfg.get("ana_enabled", True):
+        ana = []
+    pool, label = (nerai, "狙い目") if nerai else (ana, "穴目")
+    if not pool:
         return None
-    score, name, best = max(cands, key=lambda x: x[0])
-    best = dict(best)
-    best["scenario"] = name
-    return best
+    score, name, best = max(pool, key=lambda x: x[0])
+    return dict(best, scenario=name, label=label)
 
 
 def _kimarite(first: int, second_set: set, course_of: dict, c1_boat: int | None) -> str:
@@ -574,7 +606,14 @@ def build_formations(ev_df: pd.DataFrame, cfg: dict = BET_CONFIG,
             if main:
                 info["type"] = "1・2着鉄板"
         if main is None:
-            main = _search_formation(lookup, boats, [top1], cfg["pts_solid1"], set(), cover_obj)
+            # 的中率だけでなく期待値も同じくらい重く見て選ぶ（安い組み合わせばかりにならないように）
+            mode = cfg.get("solid1_obj", "main")
+            if mode == "all":
+                combos = [c for c in lookup if c.startswith(f"{top1}-")]
+                main = _form_from_combos(combos, lookup, notation=f"{top1}-全-全", kind="formation")
+            else:
+                main = _search_formation(lookup, boats, [top1], cfg["pts_solid1"], set(),
+                                         cover_obj if mode == "cover" else main_obj)
             if main:
                 info["type"] = "1着鉄板"
     if main is None:
@@ -589,25 +628,24 @@ def build_formations(ev_df: pd.DataFrame, cfg: dict = BET_CONFIG,
     elif main and info["type"] == "1-234-56":
         # 基本は1-234-56だけ。1以外で1着の確率が高い艇がいるときだけ、その艇が頭の穴目を足す（1頭は買わない）
         strong = [b for b in ranked if b != 1 and float(win_prob.get(b, 0.0)) >= cfg["outer3_other_head_min"]][:2]
-        if strong:
+        if strong and has_odds and cfg.get("ana_enabled", True):
             def ana_obj(sum_prob, avg_ev, n):
-                if has_odds and avg_ev < cfg["ana_min_ev"]:
+                if avg_ev < cfg["ana_min_ev"]:
                     return None
-                return (avg_ev if has_odds else 1.0) * (sum_prob ** 0.3)
-            f = _search_formation(lookup, boats, strong, cfg["ana_pts"], set(main["combos"]), ana_obj)
-            if f:
-                ana = dict(f, scenario="総合", first=f["g1"][0] if len(f["g1"]) == 1 else None, req=None)
+                return avg_ev * (sum_prob ** 0.3)
+            best = None
+            for a in strong:  # 穴目と同じく1着1艇固定・4点まで
+                f = _search_formation(lookup, boats, [a], cfg["ana_pts"], set(main["combos"]), ana_obj)
+                if f and (best is None or ana_obj(f["sum_prob"] / 100, f["avg_ev"], 0) > ana_obj(best["sum_prob"] / 100, best["avg_ev"], 0)):
+                    best = f
+            if best:
+                ana = dict(best, scenario="総合", first=best["g1"][0], req=None, label="穴目")
     if main:
         if ana:
             info["scenario"] = ana["scenario"]
             odds_vals = [lookup[c][1] for c in ana["combos"] if lookup[c][1] > 0]
             ana["avg_odds"] = round(sum(odds_vals) / len(odds_vals), 1) if odds_vals else 0.0
-            ana["label"] = "狙い目" if (
-                has_odds
-                and ana["avg_ev"] >= cfg["nerai_min_ev"]
-                and ana["sum_prob"] / 100 >= cfg["nerai_min_prob"]
-                and ana["avg_odds"] >= cfg["nerai_min_odds"]
-            ) else "穴目"
+            ana.setdefault("label", "穴目")
 
     make_comments(main, ana, info, before_info, names, boats, outer_record)
     if ana and ana.get("label") == "狙い目" and ana.get("comment"):
