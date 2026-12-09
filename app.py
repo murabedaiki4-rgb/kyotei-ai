@@ -675,8 +675,8 @@ def render_locked_saved_picks(saved_df: pd.DataFrame, title: str = "AI予想"):
     ana_label = str(ana_df["区分"].iloc[0]) if not ana_df.empty else "穴目"
 
     rows = _pick_row_html("本線", "#1d4ed8", main_df)
-    rows += _pick_row_html(ana_label, "#d97706", ana_df if not ana_df.empty else None,
-                           "穴目なし：本線が硬いレースなので本線で勝負！")
+    if not ana_df.empty:  # 穴目がないレースは本線の段だけを出す
+        rows += _pick_row_html(ana_label, "#d97706", ana_df)
     html = (f'<div class="pick-card"><div class="pick-head">{title}</div>{rows}'
             f'<div class="pick-meta" style="text-align:right; padding:4px 14px 8px;">🔒 確定: {rec_time}</div></div>')
     st.markdown(html, unsafe_allow_html=True)
