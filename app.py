@@ -283,29 +283,44 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-def get_mascot_svg(size: int = 72) -> str:
-    return (
+def get_mascot_svg(size: int = 72, mood: str = "normal") -> str:
+    """AIちゃん（クジラ）。mood="fierce" で穴目用のちょっと怖い顔"""
+    body = "#1d4ed8" if mood == "fierce" else "#2563eb"
+    common = (
         f'<svg width="{size}" height="{size}" viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg">'
-        '<circle cx="60" cy="60" r="56" fill="#0284c7"/>'
-        '<circle cx="60" cy="60" r="50" fill="#38bdf8"/>'
-        '<ellipse cx="60" cy="78" rx="30" ry="28" fill="#1e293b"/>'
-        '<ellipse cx="60" cy="80" rx="20" ry="22" fill="#ffffff"/>'
-        '<path d="M36 68 Q60 76 84 68 L80 94 Q60 100 40 94 Z" fill="#e60012"/>'
-        '<rect x="57" y="70" width="6" height="26" fill="#fff100"/>'
-        '<circle cx="60" cy="44" r="24" fill="#1e293b"/>'
-        '<path d="M35 42 A25 25 0 0 1 85 42 Z" fill="#ffffff" stroke="#0068b7" stroke-width="3"/>'
-        '<rect x="38" y="34" width="19" height="12" rx="4" fill="#fef08a" stroke="#0f172a" stroke-width="2.5"/>'
-        '<rect x="63" y="34" width="19" height="12" rx="4" fill="#fef08a" stroke="#0f172a" stroke-width="2.5"/>'
-        '<line x1="57" y1="40" x2="63" y2="40" stroke="#0f172a" stroke-width="3"/>'
-        '<circle cx="48" cy="40" r="3" fill="#0f172a"/>'
-        '<circle cx="72" cy="40" r="3" fill="#0f172a"/>'
-        '<circle cx="49" cy="39" r="1" fill="#ffffff"/>'
-        '<circle cx="73" cy="39" r="1" fill="#ffffff"/>'
-        '<polygon points="53,49 67,49 60,57" fill="#f59e0b"/>'
-        '<ellipse cx="28" cy="72" rx="7" ry="14" transform="rotate(-25 28 72)" fill="#1e293b"/>'
-        '<ellipse cx="92" cy="66" rx="7" ry="14" transform="rotate(35 92 66)" fill="#1e293b"/>'
-        '</svg>'
+        f'<circle cx="60" cy="60" r="56" fill="{"#fee2e2" if mood == "fierce" else "#e0f2fe"}"/>'
+        '<path d="M14 92 Q35 84 60 92 T106 92 L106 110 Q60 122 14 110 Z" fill="#7dd3fc"/>'
+        '<path d="M60 30 Q56 20 50 18 M60 30 Q60 18 60 14 M60 30 Q64 20 70 18" stroke="#38bdf8" stroke-width="4" fill="none" stroke-linecap="round"/>'
+        '<circle cx="50" cy="16" r="3" fill="#38bdf8"/><circle cx="60" cy="12" r="3" fill="#38bdf8"/><circle cx="70" cy="16" r="3" fill="#38bdf8"/>'
+        f'<path d="M90 70 Q104 58 108 46 Q98 52 94 52 Q100 44 98 34 Q90 46 88 58" fill="{body}" stroke="#0f172a" stroke-width="3" stroke-linejoin="round"/>'
+        f'<path d="M18 66 Q18 34 54 32 Q90 32 92 66 Q92 90 58 92 Q20 92 18 66 Z" fill="{body}" stroke="#0f172a" stroke-width="3"/>'
+        '<path d="M22 72 Q40 88 60 88 Q82 88 90 72 Q78 80 58 80 Q36 80 22 72 Z" fill="#bfdbfe" stroke="#0f172a" stroke-width="2"/>'
+        '<path d="M30 74 L30 82 M38 77 L38 85 M46 79 L46 87" stroke="#93c5fd" stroke-width="2"/>'
     )
+    if mood == "fierce":
+        face = (
+            # 吊り上がった眉
+            '<path d="M31 46 L47 52" stroke="#0f172a" stroke-width="4" stroke-linecap="round"/>'
+            '<path d="M73 46 L57 52" stroke="#0f172a" stroke-width="4" stroke-linecap="round"/>'
+            # 細めた目（上まぶたで半分隠す）
+            '<path d="M33 57 Q40 52 47 57 Q40 62 33 57 Z" fill="#ffffff" stroke="#0f172a" stroke-width="2"/>'
+            '<circle cx="41" cy="57.5" r="2.6" fill="#0f172a"/>'
+            '<path d="M57 57 Q64 52 71 57 Q64 62 57 57 Z" fill="#ffffff" stroke="#0f172a" stroke-width="2"/>'
+            '<circle cx="63" cy="57.5" r="2.6" fill="#0f172a"/>'
+            # ニヤリと笑う口と牙
+            '<path d="M44 68 Q54 74 64 66" stroke="#0f172a" stroke-width="2.8" fill="none" stroke-linecap="round"/>'
+            '<path d="M58 70 L60 74.5 L62 69" fill="#ffffff" stroke="#0f172a" stroke-width="1.5" stroke-linejoin="round"/>'
+        )
+    else:
+        face = (
+            '<circle cx="40" cy="56" r="7" fill="#ffffff" stroke="#0f172a" stroke-width="2"/>'
+            '<circle cx="41" cy="57" r="3.5" fill="#0f172a"/><circle cx="42.5" cy="55" r="1.2" fill="#ffffff"/>'
+            '<circle cx="64" cy="56" r="7" fill="#ffffff" stroke="#0f172a" stroke-width="2"/>'
+            '<circle cx="65" cy="57" r="3.5" fill="#0f172a"/><circle cx="66.5" cy="55" r="1.2" fill="#ffffff"/>'
+            '<path d="M46 67 Q52 72 58 67" stroke="#0f172a" stroke-width="2.5" fill="none" stroke-linecap="round"/>'
+            '<circle cx="32" cy="66" r="3.5" fill="#f9a8d4"/><circle cx="72" cy="66" r="3.5" fill="#f9a8d4"/>'
+        )
+    return common + face + '</svg>'
 
 def render_mascot(message: str):
     html = (
@@ -579,7 +594,8 @@ def _group_notation(df: pd.DataFrame) -> str:
     return f"{''.join(map(str, g1))}-{''.join(map(str, g2))}-{''.join(map(str, g3))}"
 
 def _pick_row_html(label: str, color: str, df: pd.DataFrame | None, empty_text: str = "") -> str:
-    side = (f'<div class="pick-side">{get_mascot_svg(56)}'
+    mood = "fierce" if label.startswith(("穴目", "狙い目")) else "normal"
+    side = (f'<div class="pick-side">{get_mascot_svg(56, mood)}'
             f'<div><span class="pick-tag" style="background:{color};">{label}</span></div></div>')
     if df is None or df.empty:
         return (f'<div class="pick-row">{side}<div class="pick-main-col">'
