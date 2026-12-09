@@ -6,7 +6,7 @@
    → モデル単独の確率は大穴ほど過大評価になりやすく、EV>1 の買い目の多くが
      「モデルの誤差」になってしまうため。
 3. フォーメーションは総当たり探索。レースを「1・2着鉄板／1着鉄板／通常」に分けて点数を変える。
-   穴目は 差し・まくり・まくり差し・カドまくり・攻め流れBOX・外の伸び（チルト跳ね）・総合 の展開を
+   穴目は 差し・まくり・まくり差し・カドまくり・攻め流れBOX・外の伸び（チルト3度＋外から1着実績）・総合 の展開を
    すべて作って比べ、最も良いものを採用する。
 """
 import math
@@ -31,8 +31,9 @@ BET_CONFIG = {
     "ana_pts": (3, 6),            # 穴目
     "ana_min_ev": 0.0,            # 穴目の最低平均期待値（0なら必ず出す）
     # --- 穴目の注目艇（伸び型の外枠） ---
-    "tilt_threshold": 0.5,        # チルトがこれ以上で…
-    "outer_course_min": 4,        # …展示進入がこのコース以降の艇を「注目艇」とする
+    "tilt_threshold": 3.0,        # 今回のチルトがこれ以上（チルト3度）で…
+    "outer_course_min": 4,        # …展示進入がこのコース以降で…
+    "focus_min_outer_wins": 1,    # …過去の結果で4〜6コースからの1着がこの回数以上の選手だけ「注目艇」
     "focus_bonus": 1.3,           # 注目艇の展開は、モデルがチルトを知らない分だけ評価を上乗せ
     "bet_unit": 100,
 }
@@ -167,20 +168,25 @@ def _search_formation(lookup: dict, boats: list, g1_cands: list, pts_range: tupl
     return best
 
 
-def find_focus_boats(before_info: dict | None, cfg: dict = BET_CONFIG) -> list[int]:
-    """チルトを跳ねている外枠（伸び型）の艇を探す"""
-    if not before_info:
+def find_focus_boats(before_info: dict | None, cfg: dict = BET_CONFIG,
+                     outer_record: dict | None = None) -> list[int]:
+    """チルト3度で外コースに入り、しかも外コースから1着を取った実績がある選手の艇を探す。
+    outer_record: {艇番: (4〜6コースからの1着回数, 4〜6コースの出走回数)}
+    実績データが無いときは誰も注目艇にしない（チルトだけでは判断しない）。"""
+    if not before_info or not outer_record:
         return []
     out = []
     for b, d in (before_info.get("ex_data") or {}).items():
         try:
+            b = int(b)
             tilt = float(d.get("チルト") or 0.0)
             course = int(d.get("展示進入") or b)
         except (TypeError, ValueError):
             continue
-        if tilt >= cfg["tilt_threshold"] and course >= cfg["outer_course_min"]:
-            out.append((tilt, int(b)))
-    return [b for _, b in sorted(out, reverse=True)]
+        wins = (outer_record.get(b) or (0, 0))[0]
+        if tilt >= cfg["tilt_threshold"] and course >= cfg["outer_course_min"] and wins >= cfg["focus_min_outer_wins"]:
+            out.append((wins, tilt, b))
+    return [b for _, _, b in sorted(out, reverse=True)]
 
 
 def _course_map(before_info: dict | None, boats: list) -> dict[int, int]:
@@ -274,7 +280,7 @@ def _kimarite(first: int, second_set: set, course_of: dict, c1_boat: int | None)
 
 
 def make_comments(main: dict | None, ana: dict | None, info: dict, before_info: dict | None,
-                  names: dict | None, boats: list) -> None:
+                  names: dict | None, boats: list, outer_record: dict | None = None) -> None:
     """買い目の下に出す展開予想（決まり手入りのひとこと）を main / ana に書き込む"""
     names = names or {}
     cmap = _course_map(before_info, boats)          # コース → 艇
@@ -325,13 +331,16 @@ def make_comments(main: dict | None, ana: dict | None, info: dict, before_info: 
         elif sc == "カドまくり":
             ana["comment"] = f"カドから{nm(f)}が一気にまくる！" + (f"{nm(r)}が続く" if r else "")
         elif sc == "外の伸び":
-            ana["comment"] = f"チルトを跳ねた{nm(f)}が伸びて{_kimarite(f, set(ana['g2']), course_of, c1)}！"
+            wins = (outer_record or {}).get(f, (0, 0))[0]
+            ana["comment"] = (f"チルト3度の{nm(f)}が伸びて{_kimarite(f, set(ana['g2']), course_of, c1)}！"
+                              f"（外コースから1着{wins}回の実績）")
         else:
             ana["comment"] = f"{nm(f)}の{_kimarite(f, set(ana['g2']), course_of, c1)}で波乱！"
 
 
 def build_formations(ev_df: pd.DataFrame, cfg: dict = BET_CONFIG,
-                     before_info: dict | None = None, names: dict | None = None) -> tuple[dict | None, dict | None, dict]:
+                     before_info: dict | None = None, names: dict | None = None,
+                     outer_record: dict | None = None) -> tuple[dict | None, dict | None, dict]:
     """本線フォーメーション（必ず出す）と穴目フォーメーション（条件付き）を作る。
     戻り値: (本線, 穴目 or None, 情報 {"type": レースのタイプ, "focus": 注目艇, ...})
 
@@ -339,8 +348,8 @@ def build_formations(ev_df: pd.DataFrame, cfg: dict = BET_CONFIG,
       1・2着鉄板 : 1着・2着とも硬い → 1-2着固定で 2〜4点、穴目なし
       1着鉄板    : 1着は硬いが2・3着は混戦 → 1着固定で本線 6〜10点、穴目なし
       通常       : 本線 4〜8点 ＋ 穴目
-    チルト跳ねの外枠（注目艇）がいる場合は、本線が硬くても「通常」とし、その艇1着の穴目を出す
-    （モデルはチルトを学習していないため、ルールで補う）。"""
+    チルト3度で外コースに入り、外コースから1着を取った実績がある選手（注目艇）がいる場合は、
+    本線が硬くても「通常」とし、その艇1着の展開も穴目の候補に入れる（モデルはチルトを学習していないため）。"""
     info = {"type": "通常", "focus": None, "p1": 0.0, "p2_given_1": 0.0}
     if ev_df is None or ev_df.empty:
         return None, None, info
@@ -363,7 +372,7 @@ def build_formations(ev_df: pd.DataFrame, cfg: dict = BET_CONFIG,
     exacta = p[first == top1].groupby(second[first == top1]).sum().sort_values(ascending=False)
     top2 = int(exacta.index[0])
     p2_given_1 = float(exacta.iloc[0] / p1) if p1 > 0 else 0.0
-    focus = [b for b in find_focus_boats(before_info, cfg) if b in boats and b != top1]
+    focus = [b for b in find_focus_boats(before_info, cfg, outer_record) if b in boats and b != top1]
     info.update({"p1": round(p1, 3), "p2_given_1": round(p2_given_1, 3), "focus": focus[0] if focus else None})
 
     def main_obj(sum_prob, avg_ev, n):
@@ -401,7 +410,7 @@ def build_formations(ev_df: pd.DataFrame, cfg: dict = BET_CONFIG,
         if ana:
             info["scenario"] = ana["scenario"]
 
-    make_comments(main, ana, info, before_info, names, boats)
+    make_comments(main, ana, info, before_info, names, boats, outer_record)
     return main, ana, info
 
 

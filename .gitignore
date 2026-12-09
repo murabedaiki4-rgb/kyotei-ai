@@ -6,3 +6,4 @@ bot_logs/
 auto_bot.lock
 race_history.csv
 schedule_cache/
+racer_stats/

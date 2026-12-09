@@ -1,11 +1,12 @@
 import os
 import re
 import json
+import glob
 import sys
 import traceback
 import time
 import pickle
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import pandas as pd
 
@@ -25,6 +26,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOCK_PATH = "auto_bot.lock"   # 二重起動防止用
 LOG_DIR = "bot_logs"          # 動作記録（日付ごと）
 SCHED_DIR = "schedule_cache"  # 番組表（締切時刻）を1日1回だけ取得して保存
+STATS_DIR = "racer_stats"     # 選手ごとの「外コース(4〜6)からの1着回数」を1日1回集計して保存
 LOCK_STALE_SEC = 600          # 10分以上残っているロックは異常終了の残骸とみなす
 
 
@@ -89,6 +91,42 @@ def load_schedule(hd: str) -> dict[str, dict[int, str]]:
     return sched
 
 
+def load_outer_stats(hd: str) -> dict[str, tuple[int, int]]:
+    """選手(登録番号)ごとの (4〜6コースからの1着回数, 4〜6コースの出走回数)。
+    history_cache（過去のレース結果）から1日1回だけ集計し、ファイルに保存する。
+    朝の最初の起動時に、直近3日分の結果も history_cache に追加する。"""
+    path = os.path.join(STATS_DIR, f"{hd}.json")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            return {k: tuple(v) for k, v in json.load(f).items()}
+
+    from train import load_day, CACHE_DIR
+    base = datetime.strptime(hd, "%Y%m%d")
+    for d in range(1, 4):
+        try:
+            load_day(base - timedelta(days=d))
+        except Exception as e:
+            print(f"  -> 過去結果の取得に失敗 ({(base - timedelta(days=d)):%Y%m%d}): {e}")
+
+    frames = []
+    for fp in glob.glob(os.path.join(CACHE_DIR, "*.csv")):
+        try:
+            frames.append(pd.read_csv(fp, dtype={"登録番号": str}, usecols=["登録番号", "着順", "展示進入"]))
+        except Exception:
+            pass
+    stats: dict[str, tuple[int, int]] = {}
+    if frames:
+        df = pd.concat(frames, ignore_index=True)
+        outer = df[pd.to_numeric(df["展示進入"], errors="coerce") >= 4]
+        g = outer.groupby("登録番号")["着順"].agg(starts="size", wins=lambda x: int((x == 1).sum()))
+        stats = {str(reg): (int(r["wins"]), int(r["starts"])) for reg, r in g.iterrows()}
+    os.makedirs(STATS_DIR, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(stats, f, ensure_ascii=False)
+    print(f"  -> 選手の外コース成績を集計: {len(stats)}人（{len(frames)}日分）")
+    return stats
+
+
 def get_venue_deadlines(hd: str, jcd: str) -> dict[int, str]:
     """番組表に無かった場だけ、出走表ページから締切時刻を取る（予備）"""
     jcd_pad = str(jcd).zfill(2)
@@ -127,6 +165,11 @@ def run_auto_bot(max_diff_min: float = 13.0, min_diff_min: float = 1.0, force_te
     check_model_bundle(model_bundle)
 
     schedule = load_schedule(hd)
+    try:
+        outer_stats = load_outer_stats(hd)
+    except Exception as e:
+        print(f"  -> 外コース成績の集計エラー: {e}")
+        outer_stats = {}
     active_jcds = sorted(schedule.keys()) or get_today_active_venues(hd)
     print(f"  -> 本日開催場 ({len(active_jcds)}場): {[JCD_MAP.get(j, j) for j in active_jcds]}")
 
@@ -174,13 +217,16 @@ def run_auto_bot(max_diff_min: float = 13.0, min_diff_min: float = 1.0, force_te
 
                 ev_df = predict_trifecta_ev(model_bundle, race["boats"], before, odds_map, jcd_pad)
                 names = dict(zip(race["boats"]["枠番"].astype(int), race["boats"]["選手名"].astype(str)))
-                main_form, ana_form, info = build_formations(ev_df, BET_CONFIG, before_info=before, names=names)
+                outer_record = {int(b): outer_stats.get(str(reg), (0, 0))
+                                for b, reg in zip(race["boats"]["枠番"], race["boats"]["登録番号"])}
+                main_form, ana_form, info = build_formations(ev_df, BET_CONFIG, before_info=before,
+                                                             names=names, outer_record=outer_record)
                 if not main_form:
                     print("     フォーメーションを作成できませんでした")
                     continue
                 picks_df = formations_to_picks(ev_df, main_form, ana_form)
                 print(f"     [{info['type']}] 1着本命{info['p1']*100:.0f}% / 2着本命{info['p2_given_1']*100:.0f}%"
-                      + (f" / 注目艇{info['focus']}号艇(チルト跳ね)" if info['focus'] else ""))
+                      + (f" / 注目艇{info['focus']}号艇(チルト3度・外から1着{outer_record.get(info['focus'], (0, 0))[0]}回)" if info['focus'] else ""))
                 print(f"     本線 {main_form['notation']}（{main_form['count']}点）: {main_form.get('comment', '')}")
                 if ana_form:
                     print(f"     穴目 {ana_form['notation']}（{ana_form['count']}点・{ana_form.get('scenario', '')}）: {ana_form.get('comment', '')}")
