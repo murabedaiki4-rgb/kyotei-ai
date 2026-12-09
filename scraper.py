@@ -126,7 +126,7 @@ def get_beforeinfo(hd: str, jcd: str, rno: int) -> dict:
     soup = fetch_soup(url)
 
     ex_data = {
-        i: {"展示タイム": None, "チルト": 0.0, "展示進入": i, "展示ST": None}
+        i: {"展示タイム": None, "チルト": None, "展示進入": i, "展示ST": None}
         for i in range(1, 7)
     }
 
@@ -166,7 +166,10 @@ def get_beforeinfo(hd: str, jcd: str, rno: int) -> dict:
     wind_speed = int(ws_m.group(1)) if ws_m else 2
     wave_height = int(wh_m.group(1)) if wh_m else 2
 
-    return {"ex_data": ex_data, "wind_speed": wind_speed, "wave_height": wave_height}
+    # 展示航走の結果が公開済みか（展示タイムが1艇でも出ていれば公開済み）
+    has_exhibition = any(d.get("展示タイム") for d in ex_data.values())
+    return {"ex_data": ex_data, "wind_speed": wind_speed, "wave_height": wave_height,
+            "has_exhibition": has_exhibition}
 
 def get_odds3t(hd: str, jcd: str, rno: int) -> dict:
     """3連単オッズ120通りを取得（20行のオッズ本体テーブルを自動検出して取得）"""

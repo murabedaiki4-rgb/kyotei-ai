@@ -643,6 +643,13 @@ def render_boat_info(boats: list):
     """判断材料：各艇の進入・展示タイム（順位）・チルト・外コース1着・勝率・モーター"""
     if not boats:
         return
+    if any(b.get("展示前") for b in boats):
+        st.markdown(
+            "<div style='background:#fef2f2; border:1px solid #fecaca; color:#991b1b; border-radius:8px; "
+            "padding:6px 10px; font-size:13px; font-weight:700; margin:-6px 0 8px;'>"
+            "※ 展示航走の結果が出る前に確定した予想です。展示タイム・チルト・進入は予想に反映されていません。</div>",
+            unsafe_allow_html=True,
+        )
     rows = []
     for b in sorted(boats, key=lambda x: (x.get("進入") or x.get("枠") or 9)):
         tilt = b.get("チルト")
@@ -979,7 +986,7 @@ with st.sidebar:
 - **展開予想:** 買い目の下に決まり手入りのひとことを表示
 - **全レース必ず予想を出します（見送りなし）**
 - **1点あたり投資額:** {BET_CONFIG['bet_unit']}円
-- **公開タイミング:** 締切12分前ごろ
+- **公開タイミング:** 展示航走の結果が出たらすぐ（遅くとも締切7〜8分前）
     """)
     st.caption("※AI確率はモデルの予測とオッズ（市場の見立て）を組み合わせて補正しています。")
 
@@ -1067,7 +1074,7 @@ tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
 
 # --- タブ1：レース買い目確認（記録シートを読むだけ。選び直すと即表示） ---
 with tab1:
-    render_mascot("締切12分前ごろに確定した公式予想を表示するよ！場とレースを選ぶだけで切り替わるよ。")
+    render_mascot("展示航走の結果を見てから確定した公式予想を表示するよ！場とレースを選ぶだけで切り替わるよ。")
 
     col1, col2, col3 = st.columns(3)
     with col1:
@@ -1094,7 +1101,7 @@ with tab1:
         render_locked_saved_picks(existing_df, f"{selected_jcd.split(':')[1]} {rno}R AI予想{dl_txt}")
         render_boat_info(race_info_map.get((str(hd), str(jcd).zfill(2), int(rno)), []))
     elif deadline_dt is not None and now_jst() < deadline_dt:
-        st.info(f"予想を作成中です{dl_txt}。締切12分前ごろに公開されます。公開後は左の「最新の記録に更新」を押すと表示されます。")
+        st.info(f"予想を作成中です{dl_txt}。展示航走の結果が出たら公開されます（遅くとも締切7〜8分前）。公開後は左の「最新の記録に更新」を押すと表示されます。")
     else:
         st.warning(f"このレース{dl_txt}の予想記録はありません（Botが動いていなかった可能性があります）。")
 

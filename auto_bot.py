@@ -29,6 +29,7 @@ LOG_DIR = "bot_logs"          # 動作記録（日付ごと）
 SCHED_DIR = "schedule_cache"  # 番組表（締切時刻）を1日1回だけ取得して保存
 STATS_DIR = "racer_stats"     # 選手ごとの「外コース(4〜6)からの1着回数」を1日1回集計して保存
 LOCK_STALE_SEC = 600          # 10分以上残っているロックは異常終了の残骸とみなす
+EXHIBITION_WAIT_UNTIL_MIN = 8.0   # 展示が出るのを待つのは締切この分前まで（過ぎたら展示なしで確定）。遅くとも締切7〜8分前に確定
 
 
 class _Tee:
@@ -148,6 +149,7 @@ def build_race_info(boats_df: pd.DataFrame, before: dict, outer_record: dict,
                     course_stats: dict | None = None) -> list[dict]:
     """カードの下に出す判断材料（各艇）"""
     ex = (before or {}).get("ex_data") or {}
+    has_ex = bool((before or {}).get("has_exhibition"))
     times = {int(b): d.get("展示タイム") for b, d in ex.items() if d.get("展示タイム")}
     order = {b: i + 1 for i, (b, _) in enumerate(sorted(times.items(), key=lambda kv: kv[1]))}
     out = []
@@ -156,17 +158,19 @@ def build_race_info(boats_df: pd.DataFrame, before: dict, outer_record: dict,
         d = ex.get(b) or {}
         wins, starts = outer_record.get(b, (0, 0))
         c = d.get("展示進入") or b
-        cs = ((course_stats or {}).get(str(r.get("登録番号", ""))) or {}).get(int(c))
+        cs = ((course_stats or {}).get(str(r.get("登録番号", ""))) or {}).get(int(c)) if has_ex else None
         out.append({
-            "コース成績": ({"コース": int(c), "出走": cs[0], "1着": cs[1], "2連": cs[2], "3連": cs[3]}
+            "コース成績": (None if not has_ex else
+                       {"コース": int(c), "出走": cs[0], "1着": cs[1], "2連": cs[2], "3連": cs[3]}
                        if cs else {"コース": int(c), "出走": 0, "1着": 0, "2連": 0, "3連": 0}),
             "枠": b,
             "選手": str(r.get("選手名", "")),
             "級": str(r.get("級別", "")),
-            "進入": d.get("展示進入"),
+            "展示前": not has_ex,
+            "進入": d.get("展示進入") if has_ex else None,
             "展示": d.get("展示タイム"),
             "展示順": order.get(b),
-            "チルト": d.get("チルト"),
+            "チルト": d.get("チルト") if has_ex else None,
             "外1着": int(wins),
             "外出走": int(starts),
             "勝率": r.get("全国勝率"),
@@ -250,15 +254,21 @@ def run_auto_bot(max_diff_min: float = 13.0, min_diff_min: float = 1.0, force_te
             if not existing.empty:
                 continue
 
-            print(f"  -> [対象] {venue_name} {rno}R (締切 {dl_str}, 残り {diff_min:.2f}分) 予想生成中...")
             try:
+                # 先に直前情報を見て、展示航走の結果が出ているか確認する
+                before = get_beforeinfo(hd, jcd_pad, rno)
+                if not isinstance(before, dict):
+                    before = {"ex_data": {}, "wind_speed": 2, "wave_height": 2, "has_exhibition": False}
+                has_ex = bool(before.get("has_exhibition"))
+                if not has_ex and diff_min > EXHIBITION_WAIT_UNTIL_MIN and not force_test:
+                    print(f"  -> [展示待ち] {venue_name} {rno}R (締切 {dl_str}, 残り {diff_min:.1f}分)")
+                    continue
+
+                print(f"  -> [対象] {venue_name} {rno}R (締切 {dl_str}, 残り {diff_min:.2f}分) 予想生成中..."
+                      + ("" if has_ex else " ※展示前のため展示なしで確定"))
                 race = get_racelist(hd, jcd_pad, rno)
                 if not race or race["boats"].empty:
                     continue
-
-                before = get_beforeinfo(hd, jcd_pad, rno)
-                if not isinstance(before, dict):
-                    before = {"ex_data": {}, "wind_speed": 2, "wave_height": 2}
 
                 odds_map = get_odds3t(hd, jcd_pad, rno)
                 if not odds_map:
