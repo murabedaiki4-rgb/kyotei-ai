@@ -11,6 +11,7 @@ from train import get_daily_schedule_fast
 from predictor import BET_CONFIG
 from logger import (
     read_logs,
+    read_archive,
     read_results,
     read_race_info,
     get_existing_prediction,
@@ -760,6 +761,25 @@ def load_results() -> pd.DataFrame:
     except Exception:
         return pd.DataFrame(columns=["hd", "jcd", "競艇場", "rno", "3連単", "払戻金", "記録日時"])
 
+@st.cache_data(ttl=3600, show_spinner="保管中の古い記録を読み込み中...")
+def load_archive() -> pd.DataFrame:
+    try:
+        return read_archive()
+    except Exception:
+        return pd.DataFrame()
+
+def logs_since(from_hd: str | None) -> pd.DataFrame:
+    """from_hd 以降の記録。logs シートより古い期間が必要なときだけ archive も読む"""
+    need_archive = from_hd is None or logs_df.empty or from_hd < str(logs_df["hd"].min())
+    df = logs_df
+    if need_archive:
+        arc = load_archive()
+        if not arc.empty:
+            df = pd.concat([arc, logs_df], ignore_index=True)
+    if from_hd:
+        df = df[df["hd"] >= from_hd]
+    return df
+
 @st.cache_data(ttl=LOG_TTL, show_spinner=False)
 def load_race_info() -> dict:
     try:
@@ -972,6 +992,7 @@ with st.sidebar:
         load_logs.clear()
         load_results.clear()
         load_race_info.clear()
+        load_archive.clear()
         st.rerun()
     st.caption(f"記録は{LOG_TTL}秒ごとに自動で読み直します。")
     st.header("公式AI基準ルール（固定）")
@@ -1225,7 +1246,8 @@ with tab4:
     col4_1, col4_2 = st.columns(2)
     with col4_1:
         target_hd_tab4 = st.text_input("対象日 (YYYYMMDD)", value=now_jst().strftime("%Y%m%d"), key="tab4_hd")
-    day_logs_t4 = logs_df[logs_df["hd"] == str(target_hd_tab4)] if not logs_df.empty else pd.DataFrame()
+    _t4_src = logs_since(str(target_hd_tab4))
+    day_logs_t4 = _t4_src[_t4_src["hd"] == str(target_hd_tab4)] if not _t4_src.empty else pd.DataFrame()
     day_res_t4 = results_df[results_df["hd"] == str(target_hd_tab4)] if not results_df.empty else pd.DataFrame()
     with col4_2:
         jcds_t4 = sorted((set(day_logs_t4["jcd"]) if not day_logs_t4.empty else set())
@@ -1346,7 +1368,7 @@ with tab6:
     days_map = {"今日": 0, "直近7日": 6, "直近30日": 29, "全期間": None}
     nd = days_map[period]
     cutoff = None if nd is None else (now_jst() - pd.Timedelta(days=nd)).strftime("%Y%m%d")
-    adf = prepare_analysis_df(logs_df, cutoff)
+    adf = prepare_analysis_df(logs_since(cutoff), cutoff)
 
     if adf.empty:
         st.info("この期間の確定済みの記録がありません。")

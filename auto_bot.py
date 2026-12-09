@@ -18,7 +18,8 @@ from logger import (
     get_existing_prediction,
     save_predictions,
     save_race_info,
-    settle_results
+    settle_results,
+    archive_old_logs,
 )
 
 JST = ZoneInfo("Asia/Tokyo")
@@ -211,6 +212,18 @@ def run_auto_bot(max_diff_min: float = 13.0, min_diff_min: float = 1.0, force_te
         print(f"  -> 結果確定更新: {settled_cnt} レース")
     except Exception as e:
         print(f"  -> 結果確定エラー: {e}")
+
+    # 1日1回：確定から60日たった記録を archive シートへ移す（スプレッドシートの容量対策）
+    marker = os.path.join(STATS_DIR, f"archived_{hd}.txt")
+    if not os.path.exists(marker):
+        try:
+            moved = archive_old_logs()
+            os.makedirs(STATS_DIR, exist_ok=True)
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write(str(moved))
+            print(f"  -> 古い記録を保管シートへ移動: {moved} レース")
+        except Exception as e:
+            print(f"  -> 記録の保管エラー（次回の起動で再試行）: {e}")
 
     with open(MODEL_PATH, "rb") as f:
         model_bundle = pickle.load(f)

@@ -17,6 +17,9 @@ LOCAL_KEY_PATH = "service_account.json"
 RESULT_COLUMNS = ["hd", "jcd", "競艇場", "rno", "3連単", "払戻金", "記録日時"]
 RACEINFO_SHEET = "race_info"     # 判断材料（各艇の展示・チルト・進入など）。1レース1行、中身はJSON
 RACEINFO_COLUMNS = ["hd", "jcd", "rno", "記録日時", "data"]
+ARCHIVE_SHEET = "archive"        # 確定から一定期間たった記録の保管用。1レース1行（中身はJSON）
+ARCHIVE_COLUMNS = ["hd", "jcd", "rno", "保管日時", "rows"]
+ARCHIVE_AFTER_DAYS = 60          # この日数より前の確定済みの記録を archive に移す
 _WS_CACHE: dict = {}
 
 COLUMNS = [
@@ -114,13 +117,17 @@ def _read_all_df(ws=None) -> pd.DataFrame:
         padded = list(r) + [""] * max(0, len(header) - len(r))
         normalized_rows.append(padded[:len(header)])
 
-    df = pd.DataFrame(normalized_rows, columns=header)
-    sheet_header = header
+    df = _normalize_logs_df(pd.DataFrame(normalized_rows, columns=header))
+    df.attrs["sheet_header"] = header
+    return df
+
+
+def _normalize_logs_df(df: pd.DataFrame) -> pd.DataFrame:
+    """記録の型をそろえる（logs シート・archive シート共通）"""
     for col in COLUMNS:
         if col not in df.columns:
             df[col] = ""
-    df = df[COLUMNS]
-
+    df = df[COLUMNS].copy()
     if df.empty:
         return df
 
@@ -138,7 +145,6 @@ def _read_all_df(ws=None) -> pd.DataFrame:
     df["的中"] = df["的中"].astype(str).str.strip().str.upper().isin(["TRUE", "1", "YES"])
     for c in ["買い目表記", "展開予想", "レースタイプ"]:
         df[c] = df[c].astype(str).fillna("")
-    df.attrs["sheet_header"] = sheet_header
     return df
 
 
@@ -181,6 +187,76 @@ def read_race_info() -> dict:
         except Exception:
             continue
     return out
+
+
+def archive_old_logs(days: int = ARCHIVE_AFTER_DAYS) -> int:
+    """確定済みで days 日より前の記録を archive シートへ移す（1レース1行に圧縮）。
+    先に archive へ書いてから logs の行を消す。すでに archive にあるレースは二重に書かない。
+    戻り値: 移したレース数"""
+    ws = _get_worksheet()
+    df = _read_all_df(ws)
+    if df.empty:
+        return 0
+    cutoff = (datetime.now(JST) - timedelta(days=days)).strftime("%Y%m%d")
+    old_mask = (df["hd"] < cutoff) & df["確定済"]
+    # 同じレースの中に未確定の行が残っていたら、そのレースは移さない
+    race_key = df["hd"] + "_" + df["jcd"] + "_" + df["rno"].astype(str)
+    unsettled_races = set(race_key[~df["確定済"]])
+    old_mask &= ~race_key.isin(unsettled_races)
+    if not old_mask.any():
+        return 0
+
+    aws = _get_worksheet(ARCHIVE_SHEET, ARCHIVE_COLUMNS)
+    done = {(r[0], r[1].zfill(2), _to_int(r[2], 0)) for r in aws.get_all_values()[1:] if len(r) >= 3}
+    now_str = datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S")
+    new_rows = []
+    old = df[old_mask]
+    for (hd, jcd, rno), g in old.groupby(["hd", "jcd", "rno"], sort=True):
+        if (hd, jcd, int(rno)) in done:
+            continue
+        recs = g.drop(columns=["hd", "jcd", "rno"]).to_dict("records")
+        for r in recs:
+            r["確定済"] = bool(r["確定済"])
+            r["的中"] = bool(r["的中"])
+        new_rows.append([hd, jcd, int(rno), now_str, json.dumps(recs, ensure_ascii=False, default=str)])
+    if new_rows:
+        aws.append_rows(new_rows, value_input_option="RAW")
+
+    # logs から削除（下の行から順に、連続した範囲ごとに消す）
+    idx = sorted(old.index.tolist())
+    blocks, start, prev = [], idx[0], idx[0]
+    for i in idx[1:]:
+        if i == prev + 1:
+            prev = i
+            continue
+        blocks.append((start, prev))
+        start = prev = i
+    blocks.append((start, prev))
+    for a, b in reversed(blocks):
+        ws.delete_rows(a + 2, b + 2)  # シートの行番号 = 0始まりの位置 + 2（見出しの分）
+    return old.groupby(["hd", "jcd", "rno"]).ngroups
+
+
+def read_archive() -> pd.DataFrame:
+    """archive シートを1点1行の形に戻して返す（列は logs と同じ）"""
+    ws = _get_worksheet(ARCHIVE_SHEET, ARCHIVE_COLUMNS)
+    rows = []
+    for r in ws.get_all_values()[1:]:
+        if len(r) < 5:
+            continue
+        try:
+            recs = json.loads(r[4])
+        except Exception:
+            continue
+        for rec in recs:
+            rec.update({"hd": str(r[0]).strip(), "jcd": str(r[1]).strip().zfill(2), "rno": r[2]})
+            rows.append(rec)
+    if not rows:
+        return pd.DataFrame(columns=COLUMNS)
+    df = pd.DataFrame(rows)
+    for c in ["確定済", "的中"]:
+        df[c] = df[c].map(lambda v: "TRUE" if v in (True, "True", "TRUE", 1, "1") else "FALSE")
+    return _normalize_logs_df(df.astype(str))
 
 
 def _col_letter(idx0: int) -> str:
