@@ -624,21 +624,32 @@ def _pick_row_html(label: str, color: str, df: pd.DataFrame | None, empty_text: 
     probs = [_round2(p) for p in df["AI的中確率(%)"].tolist()]
     evs = [_round2(e) for e in df["期待値(EV)"].tolist()]
     meta = (f'計{len(df)}点 ／ 合成的中率 {sum(probs):.1f}% ／ 平均EV {(sum(evs) / len(evs) if evs else 0):.2f}')
-    hint = ""
-    if notation.endswith("BOX"):
-        hint = "（順番はどれでも的中）"
-    elif "=" in notation and notation.index("=") < notation.index("-"):
-        x, y = notation.split("-", 1)[0].split("=")
-        hint = f"（1着・2着は{x}と{y}のどちらが先でも的中）"
-    elif "=" in notation:
-        axis = notation.split("=")[1]
-        hint = f"（{axis}号艇は2着でも3着でも的中）"
+    lines = [x.strip() for x in notation.split(" / ") if x.strip()] or [notation]
+    lines_html = "".join(
+        f'<div class="pick-line-wrap"><span class="pick-kind">3連単</span>'
+        f'<div class="pick-line" style="display:inline-flex; vertical-align:middle;">{notation_line_html(ln)}</div>'
+        + (f'<span class="pick-meta" style="margin-left:6px;">{_notation_hint(ln)}</span>' if len(lines) > 1 and _notation_hint(ln) else "")
+        + '</div>'
+        for ln in lines
+    )
+    hint = _notation_hint(lines[0]) if len(lines) == 1 else ""
     comment_html = f'<div class="pick-comment">{comment}</div>' if comment else ""
     return (f'<div class="pick-row">{side}<div class="pick-main-col">{comment_html}'
-            f'<div class="pick-line-wrap"><span class="pick-kind">3連単</span>'
-            f'<div class="pick-line" style="display:inline-flex; vertical-align:middle;">{notation_line_html(notation)}</div></div>'
+            f'{lines_html}'
             f'<div class="pick-meta">{meta} {hint}</div>'
             f'</div></div>')
+
+def _notation_hint(notation: str) -> str:
+    """表記1行ぶんの補足（BOX・折り返しの意味）"""
+    if notation.endswith("BOX"):
+        return "（順番はどれでも的中）"
+    if "=" in notation and "-" in notation and notation.index("=") < notation.index("-"):
+        x, y = notation.split("-", 1)[0].split("=")
+        return f"（1着・2着は{x}と{y}のどちらが先でも的中）"
+    if "=" in notation:
+        axis = notation.split("=")[1]
+        return f"（{axis}号艇は2着でも3着でも的中）"
+    return ""
 
 def render_boat_info(boats: list):
     """判断材料：各艇の進入・展示タイム（順位）・チルト・外コース1着・勝率・モーター"""
