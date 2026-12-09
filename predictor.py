@@ -47,42 +47,65 @@ BET_CONFIG = {
     "sashi_min_share": 0.15,      # 1-2（2連単）の市場確率がこれ以上で、しかも全2連単で1番人気
     "sashi_ratio": 0.60,          # 2-1 の市場確率が 1-2 の0.6〜1/0.6倍なら「同じくらい売れている」
     "bet_unit": 100,
-    # --- 賭け金の配分（1レースの上限の中で、期待値の高い買い目を厚く）---
+    # --- 賭け金の配分（1レースの上限の中で、どれが当たってもトリガミにならないように）---
     "race_budget": 2000,          # 1レースの上限（円）
-    "stake_ev_min": 1.0,          # 期待値がこれ以上の買い目だけ厚くする（それ以外は100円）
-    "stake_scale": 10,            # 期待値が 1.0 を超えた分 × この数 ＝ 上乗せする口数（100円単位）
+    "gami_margin": 1.10,          # 払戻がレース合計のこの倍率以上になるように（締切までのオッズ下落に備えて1割の余裕）
+    "stake_ev_min": 1.0,          # トリガミ対策のあと予算が余れば、期待値がこれ以上の買い目を厚くする
     "stake_max_per_combo": 1000,  # 1点あたりの上限（円）
 }
 
 
 def allocate_stakes(picks: pd.DataFrame, cfg: dict = BET_CONFIG) -> pd.Series:
-    """1点ごとの賭け金（100円単位）を決める。
-    ・全部の買い目に最低100円（見送りなし）
-    ・期待値が stake_ev_min 以上の買い目だけ、超えた分に応じて上乗せ（1点の上限あり）
-    ・レースの合計は race_budget 以内。足りないときは「期待値の超過分 ÷ すでに上乗せした口数」が
-      大きい買い目から1口ずつ配る（1点に偏りすぎないように）"""
+    """1点ごとの賭け金（100円単位）を、直前オッズを見て決める。
+    1) 全部の買い目に100円（見送りなし）
+    2) 「賭け金 × オッズ ＜ レースの合計 × gami_margin」＝当たってもマイナスになる買い目に、
+       当たりやすい（AI的中確率が高い）ものから100円ずつ足す。足すと合計も増えるので、
+       全部がプラスになるか、上限（race_budget）に届くまで繰り返す
+    3) 予算が残れば、期待値が stake_ev_min 以上の買い目に、どれが当たってもプラスのままの範囲で100円ずつ足す
+    オッズが安い買い目ばかりで、上限の中では全部をプラスにできないレースもある（その分はUIで警告する）"""
     unit = int(cfg["bet_unit"])
     n = len(picks)
     if n == 0:
         return pd.Series(dtype=int)
-    units = [1] * n
-    budget_units = max(int(cfg["race_budget"]) // unit, n)
-    max_units = max(int(cfg["stake_max_per_combo"]) // unit, 1)
+    odds = [float(x or 0) for x in picks["直前オッズ"].tolist()]
+    probs = [float(x or 0) for x in picks["AI的中確率(%)"].tolist()]
     evs = [float(x or 0) for x in picks["期待値(EV)"].tolist()]
-    want = [0] * n
-    for i, ev in enumerate(evs):
-        if ev >= cfg["stake_ev_min"]:
-            want[i] = min(int(round((ev - 1.0) * cfg["stake_scale"])), max_units - 1)
-    left = budget_units - n
-    given = [0] * n
-    while left > 0:
-        cands = [i for i in range(n) if given[i] < want[i]]
-        if not cands:
+    st_ = [unit] * n
+    if not all(o > 0 for o in odds):  # オッズが取れていないときは全部100円
+        return pd.Series(st_, index=picks.index)
+    budget = max(int(cfg["race_budget"]), n * unit)
+    cap = int(cfg["stake_max_per_combo"])
+    margin = float(cfg["gami_margin"])
+
+    def gami(k, total):
+        return st_[k] * odds[k] < total * margin
+
+    # 2) トリガミ解消
+    while True:
+        total = sum(st_)
+        bad = [k for k in range(n) if gami(k, total) and st_[k] + unit <= cap]
+        if not bad or total + unit > budget:
             break
-        i = max(cands, key=lambda k: (evs[k] - 1.0) / (given[k] + 1))
-        given[i] += 1
-        left -= 1
-    return pd.Series([(u + g) * unit for u, g in zip(units, given)], index=picks.index)
+        k = max(bad, key=lambda x: probs[x])
+        st_[k] += unit
+
+    # 3) 余った予算で期待値の高い買い目を厚く（全部プラスのまま）
+    total = sum(st_)
+    if not any(gami(k, total) for k in range(n)):
+        while total + unit <= budget:
+            cands = [k for k in range(n) if evs[k] >= cfg["stake_ev_min"] and st_[k] + unit <= cap]
+            ok = []
+            for k in cands:
+                st_[k] += unit
+                if not any(gami(x, total + unit) for x in range(n)):
+                    ok.append(k)
+                st_[k] -= unit
+            if not ok:
+                break
+            k = max(ok, key=lambda x: (evs[x] - 1.0) / st_[x])
+            st_[k] += unit
+            total += unit
+    return pd.Series(st_, index=picks.index)
 
 def check_model_bundle(bundle) -> None:
     if not isinstance(bundle, dict) or bundle.get("version") != MODEL_VERSION:
