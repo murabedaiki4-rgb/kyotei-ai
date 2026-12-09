@@ -215,6 +215,10 @@ st.markdown("""
     margin-top: 6px;
 }
 .pick-line { flex-wrap: nowrap; }
+.stake-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 6px; font-size: 12px; }
+.stake-title { background: #0f766e; color: #fff; font-weight: 800; border-radius: 6px; padding: 1px 7px; }
+.stake-chip { background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46; border-radius: 6px; padding: 1px 7px; white-space: nowrap; }
+.stake-rest { color: #64748b; }
 .boat-ball.nerai-mini { width: 24px; height: 24px; line-height: 20px; font-size: 13px; vertical-align: middle; }
 .info-wrap { overflow-x: auto; margin: -6px 0 16px; }
 .info-table {
@@ -623,7 +627,17 @@ def _pick_row_html(label: str, color: str, df: pd.DataFrame | None, empty_text: 
     comment = _first_text(df, "展開予想")
     probs = [_round2(p) for p in df["AI的中確率(%)"].tolist()]
     evs = [_round2(e) for e in df["期待値(EV)"].tolist()]
-    meta = (f'計{len(df)}点 ／ 合成的中率 {sum(probs):.1f}% ／ 平均EV {(sum(evs) / len(evs) if evs else 0):.2f}')
+    stakes = pd.to_numeric(df["投資額"], errors="coerce").fillna(100).astype(int) if "投資額" in df.columns \
+        else pd.Series([100] * len(df), index=df.index)
+    meta = (f'計{len(df)}点・{int(stakes.sum()):,}円 ／ 合成的中率 {sum(probs):.1f}% ／ '
+            f'平均EV {(sum(evs) / len(evs) if evs else 0):.2f}')
+    thick = [(str(c), int(v)) for c, v in zip(df["買い目"], stakes) if int(v) > 100]
+    stake_html = ""
+    if thick:
+        thick.sort(key=lambda x: -x[1])
+        items = "".join(f'<span class="stake-chip">{c} <b>{v:,}円</b></span>' for c, v in thick)
+        stake_html = (f'<div class="stake-line"><span class="stake-title">厚め</span>{items}'
+                      f'<span class="stake-rest">ほかは各100円</span></div>')
     lines = [x.strip() for x in notation.split(" / ") if x.strip()] or [notation]
     lines_html = "".join(
         f'<div class="pick-line-wrap"><span class="pick-kind">3連単</span>'
@@ -635,7 +649,7 @@ def _pick_row_html(label: str, color: str, df: pd.DataFrame | None, empty_text: 
     hint = _notation_hint(lines[0]) if len(lines) == 1 else ""
     comment_html = f'<div class="pick-comment">{comment}</div>' if comment else ""
     return (f'<div class="pick-row">{side}<div class="pick-main-col">{comment_html}'
-            f'{lines_html}'
+            f'{lines_html}{stake_html}'
             f'<div class="pick-meta">{meta} {hint}</div>'
             f'</div></div>')
 
@@ -1017,7 +1031,7 @@ with st.sidebar:
 - **買い方:** フォーメーション（例 1-23-234）・折り返し（例 3-156＝4、3＝4-156）・BOX を比べて最も良い形を採用。2着（1着）に複数入れた艇は必ず3着にも入れる
 - **展開予想:** 買い目の下に決まり手入りのひとことを表示
 - **全レース必ず予想を出します（見送りなし）**
-- **1点あたり投資額:** {BET_CONFIG['bet_unit']}円
+- **賭け金:** 1点 最低{BET_CONFIG['bet_unit']}円・1レース上限{BET_CONFIG['race_budget']:,}円。期待値{BET_CONFIG['stake_ev_min']:.1f}以上の買い目だけ、期待値の高さに応じて厚く（1点 最大{BET_CONFIG['stake_max_per_combo']:,}円）
 - **公開タイミング:** 展示航走の結果が出たらすぐ（遅くとも締切7〜8分前）
     """)
     st.caption("※AI確率はモデルの予測とオッズ（市場の見立て）を組み合わせて補正しています。")

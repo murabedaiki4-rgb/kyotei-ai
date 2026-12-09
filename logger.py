@@ -408,7 +408,7 @@ def save_predictions(
             "AI的中確率(%)": _to_float2(row["AI的中確率(%)"], 0.0),
             "直前オッズ": _to_float2(row["直前オッズ"], 0.0),
             "期待値(EV)": _to_float2(row["期待値(EV)"], 0.0),
-            "投資額": _to_int(bet_unit, 100),
+            "投資額": _to_int(row.get("投資額", bet_unit), _to_int(bet_unit, 100)),
             "確定済": "FALSE",
             "着順結果": "",
             "的中": "FALSE",

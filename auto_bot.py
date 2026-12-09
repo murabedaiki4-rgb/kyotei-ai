@@ -297,6 +297,7 @@ def run_auto_bot(max_diff_min: float = 13.0, min_diff_min: float = 1.0, force_te
                     print("     フォーメーションを作成できませんでした")
                     continue
                 picks_df = formations_to_picks(ev_df, main_form, ana_form, race_type=info["type"])
+                print(f"     賭け金: 合計{int(picks_df['投資額'].sum()):,}円（厚め: " + ", ".join(f"{c} {v}円" for c, v in zip(picks_df["買い目"], picks_df["投資額"]) if v > 100) + "）")
                 print(f"     [{info['type']}] 1着本命{info['p1']*100:.0f}% / 2着本命{info['p2_given_1']*100:.0f}%"
                       + (f" / 注目艇{info['focus']}号艇(チルト3度・外から1着{outer_record.get(info['focus'], (0, 0))[0]}回)" if info['focus'] else ""))
                 print(f"     本線 {main_form['notation']}（{main_form['count']}点）: {main_form.get('comment', '')}")
