@@ -817,7 +817,7 @@ with tab1:
 
 # --- タブ2：本日開催の各場ごとの一番近い締切レースとその時刻 ---
 with tab2:
-    render_mascot("本日開催中の各場について、一番近い締切レースと締切時刻を一覧表示するよ！")
+    render_mascot("本日開催中の各場の次のレースを、締切が近い順に並べて表示するよ！")
     today_hd = now_jst().strftime("%Y%m%d")
     current_dt_t2 = now_jst()
 
@@ -839,20 +839,27 @@ with tab2:
                     upcoming.append((dl_dt, r_num, dl_str))
             upcoming.sort(key=lambda x: x[0])
             if upcoming:
-                _, next_rno, next_dl = upcoming[0]
+                next_dt, next_rno, next_dl = upcoming[0]
+                mins = int((next_dt - current_dt_t2).total_seconds() // 60)
                 venue_rows.append({
+                    "_sort": next_dt.timestamp(),
                     "競艇場": f"{jcd_pad}:{venue_name}",
                     "一番近いレース": f"{next_rno}R",
-                    "締切時刻": next_dl
+                    "締切時刻": next_dl,
+                    "締切まで": f"あと{mins}分",
                 })
             else:
                 venue_rows.append({
+                    "_sort": float("inf"),
                     "競艇場": f"{jcd_pad}:{venue_name}",
                     "一番近いレース": "本日の開催終了",
-                    "締切時刻": "-"
+                    "締切時刻": "-",
+                    "締切まで": "-",
                 })
 
-        st.dataframe(pd.DataFrame(venue_rows), width="stretch", hide_index=True)
+        # 締切が近い順（開催終了の場は一番下）
+        t2_df = pd.DataFrame(venue_rows).sort_values("_sort", kind="stable").drop(columns="_sort")
+        st.dataframe(t2_df, width="stretch", hide_index=True)
 
 # --- タブ3：本日のAI回収率・成績照合 ---
 with tab3:
