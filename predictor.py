@@ -414,7 +414,8 @@ def build_formations(ev_df: pd.DataFrame, cfg: dict = BET_CONFIG,
     return main, ana, info
 
 
-def formations_to_picks(ev_df: pd.DataFrame, main: dict | None, ana: dict | None) -> pd.DataFrame:
+def formations_to_picks(ev_df: pd.DataFrame, main: dict | None, ana: dict | None,
+                        race_type: str = "") -> pd.DataFrame:
     """ログ保存用: 買い方を1点ずつの行に展開（表記と展開予想も各行に持たせる）"""
     cat, note, comment = {}, {}, {}
     ana_name = f"穴目（{ana['scenario']}）" if ana and ana.get("scenario") else "穴目"
@@ -429,4 +430,5 @@ def formations_to_picks(ev_df: pd.DataFrame, main: dict | None, ana: dict | None
     picks["区分"] = picks["買い目"].map(cat)
     picks["買い目表記"] = picks["買い目"].map(note)
     picks["展開予想"] = picks["買い目"].map(comment)
+    picks["レースタイプ"] = race_type
     return picks.reset_index(drop=True)

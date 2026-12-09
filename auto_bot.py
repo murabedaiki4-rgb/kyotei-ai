@@ -17,6 +17,7 @@ from logger import (
     get_today_active_venues,
     get_existing_prediction,
     save_predictions,
+    save_race_info,
     settle_results
 )
 
@@ -127,6 +128,32 @@ def load_outer_stats(hd: str) -> dict[str, tuple[int, int]]:
     return stats
 
 
+def build_race_info(boats_df: pd.DataFrame, before: dict, outer_record: dict) -> list[dict]:
+    """カードの下に出す判断材料（各艇）"""
+    ex = (before or {}).get("ex_data") or {}
+    times = {int(b): d.get("展示タイム") for b, d in ex.items() if d.get("展示タイム")}
+    order = {b: i + 1 for i, (b, _) in enumerate(sorted(times.items(), key=lambda kv: kv[1]))}
+    out = []
+    for _, r in boats_df.iterrows():
+        b = int(r["枠番"])
+        d = ex.get(b) or {}
+        wins, starts = outer_record.get(b, (0, 0))
+        out.append({
+            "枠": b,
+            "選手": str(r.get("選手名", "")),
+            "級": str(r.get("級別", "")),
+            "進入": d.get("展示進入"),
+            "展示": d.get("展示タイム"),
+            "展示順": order.get(b),
+            "チルト": d.get("チルト"),
+            "外1着": int(wins),
+            "外出走": int(starts),
+            "勝率": r.get("全国勝率"),
+            "モーター": r.get("モーター2連率"),
+        })
+    return out
+
+
 def get_venue_deadlines(hd: str, jcd: str) -> dict[int, str]:
     """番組表に無かった場だけ、出走表ページから締切時刻を取る（予備）"""
     jcd_pad = str(jcd).zfill(2)
@@ -224,7 +251,7 @@ def run_auto_bot(max_diff_min: float = 13.0, min_diff_min: float = 1.0, force_te
                 if not main_form:
                     print("     フォーメーションを作成できませんでした")
                     continue
-                picks_df = formations_to_picks(ev_df, main_form, ana_form)
+                picks_df = formations_to_picks(ev_df, main_form, ana_form, race_type=info["type"])
                 print(f"     [{info['type']}] 1着本命{info['p1']*100:.0f}% / 2着本命{info['p2_given_1']*100:.0f}%"
                       + (f" / 注目艇{info['focus']}号艇(チルト3度・外から1着{outer_record.get(info['focus'], (0, 0))[0]}回)" if info['focus'] else ""))
                 print(f"     本線 {main_form['notation']}（{main_form['count']}点）: {main_form.get('comment', '')}")
@@ -239,6 +266,10 @@ def run_auto_bot(max_diff_min: float = 13.0, min_diff_min: float = 1.0, force_te
                     force_overwrite=False
                 )
                 if saved:
+                    try:
+                        save_race_info(hd, jcd_pad, rno, build_race_info(race["boats"], before, outer_record))
+                    except Exception as e:
+                        print(f"     ⚠️ 判断材料の保存エラー: {e}")
                     recorded_races += 1
                     print(f"     ✅ 記録完了: {venue_name} {rno}R ({len(picks_df)}点)")
 

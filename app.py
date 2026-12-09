@@ -12,6 +12,7 @@ from predictor import BET_CONFIG
 from logger import (
     read_logs,
     read_results,
+    read_race_info,
     get_existing_prediction,
     get_daily_venue_stats,
     get_monthly_venue_stats,
@@ -213,6 +214,25 @@ st.markdown("""
     margin-top: 6px;
 }
 .pick-line { flex-wrap: nowrap; }
+.info-wrap { overflow-x: auto; margin: -6px 0 16px; }
+.info-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    white-space: nowrap;
+}
+.info-table th {
+    background: #f1f5f9; color: #475569; font-weight: 700;
+    padding: 5px 8px; text-align: center; border-bottom: 1px solid #e2e8f0;
+}
+.info-table td { padding: 4px 8px; text-align: center; border-bottom: 1px solid #f1f5f9; }
+.info-table td.name { text-align: left; font-weight: 700; }
+.info-hot { background: #fee2e2; color: #b91c1c; font-weight: 800; border-radius: 4px; padding: 0 4px; }
+.info-good { background: #dcfce7; color: #166534; font-weight: 800; border-radius: 4px; padding: 0 4px; }
+@media (max-width: 640px) { .info-table { font-size: 11px; } .info-table th, .info-table td { padding: 3px 4px; } }
 @media (max-width: 640px) {
     .pick-head { font-size: 15px; letter-spacing: 0; padding: 6px 8px; }
     .pick-row { flex-direction: column; align-items: stretch; gap: 6px; padding: 10px 10px; }
@@ -586,6 +606,45 @@ def _pick_row_html(label: str, color: str, df: pd.DataFrame | None, empty_text: 
             f'<div class="pick-meta">{meta} {hint}</div>'
             f'</div></div>')
 
+def render_boat_info(boats: list):
+    """判断材料：各艇の進入・展示タイム（順位）・チルト・外コース1着・勝率・モーター"""
+    if not boats:
+        return
+    rows = []
+    for b in sorted(boats, key=lambda x: (x.get("進入") or x.get("枠") or 9)):
+        tilt = b.get("チルト")
+        tilt_txt = "-" if tilt is None else f"{float(tilt):+.1f}"
+        if tilt is not None and float(tilt) >= 3.0:
+            tilt_txt = f'<span class="info-hot">{tilt_txt}</span>'
+        ex_t = b.get("展示")
+        rank = b.get("展示順")
+        ex_txt = "-" if not ex_t else f"{float(ex_t):.2f}（{rank}位）"
+        if rank == 1:
+            ex_txt = f'<span class="info-good">{ex_txt}</span>'
+        wins, starts = int(b.get("外1着") or 0), int(b.get("外出走") or 0)
+        outer_txt = f"{wins}/{starts}" if starts else "-"
+        if wins >= 1:
+            outer_txt = f'<span class="info-good">{outer_txt}</span>'
+        name = str(b.get("選手", "")).split()[0] if b.get("選手") else ""
+        win = b.get("勝率")
+        mot = b.get("モーター")
+        rows.append(
+            f"<tr><td>{b.get('進入') or '-'}</td><td>{boat_badge_html(int(b['枠']), small=True)}</td>"
+            f"<td class='name'>{name}</td><td>{b.get('級', '')}</td><td>{ex_txt}</td><td>{tilt_txt}</td>"
+            f"<td>{outer_txt}</td><td>{'-' if win is None else f'{float(win):.2f}'}</td>"
+            f"<td>{'-' if mot is None else f'{float(mot):.1f}'}</td></tr>"
+        )
+    html = (
+        "<div class='info-wrap'><table class='info-table'><thead><tr>"
+        "<th>進入</th><th>艇</th><th>選手</th><th>級</th><th>展示タイム</th><th>チルト</th>"
+        "<th>外1着/出走</th><th>全国勝率</th><th>モーター</th>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
+        "<div style='font-size:11px; color:#64748b; margin:-10px 0 14px;'>"
+        "進入は展示航走のもの。外1着/出走＝過去の結果で4〜6コースから出たときの1着回数／出走回数。"
+        "緑＝展示タイム1位・外から1着実績あり、赤＝チルト3度</div>"
+    )
+    st.markdown(html, unsafe_allow_html=True)
+
 def render_locked_saved_picks(saved_df: pd.DataFrame, title: str = "AI予想"):
     """1枚のカードに 本線／穴目 を上下に並べ、買い目は横一列で表示する"""
     if saved_df.empty:
@@ -649,6 +708,13 @@ def load_results() -> pd.DataFrame:
         return read_results()
     except Exception:
         return pd.DataFrame(columns=["hd", "jcd", "競艇場", "rno", "3連単", "払戻金", "記録日時"])
+
+@st.cache_data(ttl=LOG_TTL, show_spinner=False)
+def load_race_info() -> dict:
+    try:
+        return read_race_info()
+    except Exception:
+        return {}
 
 @st.cache_data(ttl=6 * 3600, show_spinner="番組表を読み込み中...")
 def cached_daily_schedule(hd_str: str) -> list:
@@ -770,10 +836,80 @@ def build_race_result_table(day_logs: pd.DataFrame, day_results: pd.DataFrame, j
         })
     return pd.DataFrame(rows)
 
+ODDS_BINS = [0, 10, 30, 100, 300, float("inf")]
+ODDS_LABELS = ["10倍未満", "10〜30倍", "30〜100倍", "100〜300倍", "300倍以上"]
+
+def prepare_analysis_df(logs: pd.DataFrame, cutoff_hd: str | None) -> pd.DataFrame:
+    if logs.empty:
+        return logs
+    df = logs[logs["確定済"]].copy()
+    if "レースタイプ" not in df.columns:
+        df["レースタイプ"] = ""
+    if cutoff_hd:
+        df = df[df["hd"] >= cutoff_hd]
+    if df.empty:
+        return df
+    cat = df["区分"].astype(str)
+    df["本線/穴目"] = cat.where(cat == "本線", "穴目")
+    df["穴目の展開"] = cat.str.extract(r"（(.+)）", expand=False).fillna("（記録なし）")
+    df.loc[df["本線/穴目"] == "本線", "穴目の展開"] = "-"
+    df["レースタイプ"] = df["レースタイプ"].replace("", "（旧形式の記録）").fillna("（旧形式の記録）")
+    df["オッズ帯"] = pd.cut(df["直前オッズ"], ODDS_BINS, labels=ODDS_LABELS, right=False).astype(str)
+    df["race_key"] = df["hd"] + "_" + df["jcd"] + "_" + df["rno"].astype(str)
+    return df
+
+def summarize_by(df: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
+    """keys ごとの成績（的中率はレース単位：そのグループの買い目のどれかが当たったか）"""
+    race = df.groupby(keys + ["race_key"], as_index=False).agg(
+        点数=("買い目", "count"), 投資=("投資額", "sum"), 払戻=("払戻金", "sum"), 的中=("的中", "any"))
+    g = race.groupby(keys, as_index=False).agg(
+        レース数=("race_key", "count"), 平均点数=("点数", "mean"), 的中レース=("的中", "sum"),
+        投資額=("投資", "sum"), 払戻額=("払戻", "sum"))
+    g["的中率(%)"] = (g["的中レース"] / g["レース数"] * 100).round(1)
+    g["回収率(%)"] = (g["払戻額"] / g["投資額"].where(g["投資額"] > 0) * 100).round(1).fillna(0)
+    g["収支(円)"] = g["払戻額"] - g["投資額"]
+    g["平均点数"] = g["平均点数"].round(1)
+    return g.sort_values(keys).reset_index(drop=True)
+
+def summarize_bets(df: pd.DataFrame, key: str) -> pd.DataFrame:
+    """1点ごとの成績（オッズ帯など、買い目1点単位で見るもの）"""
+    g = df.groupby(key, as_index=False).agg(
+        点数=("買い目", "count"), 的中数=("的中", "sum"), 投資額=("投資額", "sum"), 払戻額=("払戻金", "sum"))
+    g["的中率(%)"] = (g["的中数"] / g["点数"] * 100).round(2)
+    g["回収率(%)"] = (g["払戻額"] / g["投資額"].where(g["投資額"] > 0) * 100).round(1).fillna(0)
+    g["収支(円)"] = g["払戻額"] - g["投資額"]
+    if key == "オッズ帯":
+        g[key] = pd.Categorical(g[key], categories=ODDS_LABELS + ["nan"], ordered=True)
+        g = g.sort_values(key)
+    return g.reset_index(drop=True)
+
+def show_roi_table(df: pd.DataFrame, min_races_col: str | None = "レース数"):
+    if df.empty:
+        st.caption("データがありません。")
+        return
+
+    def roi_style(v):
+        try:
+            v = float(v)
+        except Exception:
+            return ""
+        if v >= 100:
+            return "background-color:#dcfce7; color:#166534; font-weight:800;"
+        if v >= 80:
+            return "background-color:#fef9c3; color:#854d0e; font-weight:700;"
+        return "background-color:#fee2e2; color:#991b1b;"
+
+    fmt = {c: "{:,}" for c in ["投資額", "払戻額", "レース数", "的中レース", "点数", "的中数"] if c in df.columns}
+    fmt.update({"収支(円)": "{:+,}", "回収率(%)": "{:.1f}", "的中率(%)": "{:.1f}"})
+    if "平均点数" in df.columns:
+        fmt["平均点数"] = "{:.1f}"
+    st.dataframe(df.style.map(roi_style, subset=["回収率(%)"]).format(fmt), width="stretch", hide_index=True)
+
 st.title("競艇 3連単期待値AI（公式予想）")
 
 logs_df = load_logs()
 results_df = load_results()
+race_info_map = load_race_info()
 
 with st.sidebar:
     st.markdown(f"<div style='text-align:center;'>{get_mascot_svg(90)}</div>", unsafe_allow_html=True)
@@ -781,6 +917,7 @@ with st.sidebar:
     if st.button("🔄 最新の記録に更新", width="stretch"):
         load_logs.clear()
         load_results.clear()
+        load_race_info.clear()
         st.rerun()
     st.caption(f"記録は{LOG_TTL}秒ごとに自動で読み直します。")
     st.header("公式AI基準ルール（固定）")
@@ -803,12 +940,13 @@ with st.sidebar:
     legend_html = "".join([boat_badge_html(i) for i in range(1, 7)])
     st.markdown(legend_html, unsafe_allow_html=True)
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "1. レース買い目確認（公式ロック）",
     "2. 各場の直近締切レース",
     "3. 本日のAI回収率・成績",
     "4. 場別レース結果＆的中判定",
-    "5. 場別・過去1ヶ月成績"
+    "5. 場別・過去1ヶ月成績",
+    "6. 買い方別の成績分析",
 ])
 
 # --- タブ1：レース買い目確認（記録シートを読むだけ。選び直すと即表示） ---
@@ -832,6 +970,7 @@ with tab1:
 
     if not existing_df.empty:
         render_locked_saved_picks(existing_df, f"{selected_jcd.split(':')[1]} {rno}R AI予想{dl_txt}")
+        render_boat_info(race_info_map.get((str(hd), str(jcd).zfill(2), int(rno)), []))
     elif deadline_dt is not None and now_jst() < deadline_dt:
         st.info(f"予想を作成中です{dl_txt}。締切12分前ごろに公開されます。公開後は左の「最新の記録に更新」を押すと表示されます。")
     else:
@@ -1070,3 +1209,49 @@ with tab5:
                 })
             )
             st.dataframe(styled_detail, width="stretch", hide_index=True)
+
+# --- タブ6：買い方別の成績分析 ---
+with tab6:
+    render_mascot("どの買い方が勝っていて、どれが負けているかを集計するよ！設定を見直すときの参考にしてね。")
+    period = st.radio("集計期間", ["今日", "直近7日", "直近30日", "全期間"], index=2, horizontal=True, key="t6_period")
+    days_map = {"今日": 0, "直近7日": 6, "直近30日": 29, "全期間": None}
+    nd = days_map[period]
+    cutoff = None if nd is None else (now_jst() - pd.Timedelta(days=nd)).strftime("%Y%m%d")
+    adf = prepare_analysis_df(logs_df, cutoff)
+
+    if adf.empty:
+        st.info("この期間の確定済みの記録がありません。")
+    else:
+        n_races = adf["race_key"].nunique()
+        total_bet = int(adf["投資額"].sum())
+        total_pay = int(adf["払戻金"].sum())
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("集計レース数", f"{n_races:,} R")
+        c2.metric("的中率（レース）", f"{adf.groupby('race_key')['的中'].any().mean() * 100:.1f} %")
+        c3.metric("回収率", f"{(total_pay / total_bet * 100) if total_bet else 0:.1f} %")
+        c4.metric("収支", f"{total_pay - total_bet:+,} 円")
+        if n_races < 300:
+            st.caption(f"⚠️ まだ {n_races} レース分しかないので、数字はかなりぶれます。各行100レース以上たまってから判断するのがおすすめです。")
+
+        st.subheader("① 本線と穴目")
+        show_roi_table(summarize_by(adf, ["本線/穴目"]))
+
+        st.subheader("② レースのタイプ別")
+        st.caption("1・2着鉄板／1着鉄板／通常 の判定ごと。基準（solid_first_prob・solid_second_prob）や点数の見直しに使います。")
+        show_roi_table(summarize_by(adf, ["レースタイプ", "本線/穴目"]))
+
+        st.subheader("③ 穴目の展開別")
+        st.caption("差し・まくり・まくり差し・カドまくり・攻め流れBOX・外の伸び・総合 のどれが当たっているか。")
+        show_roi_table(summarize_by(adf[adf["本線/穴目"] == "穴目"], ["穴目の展開"]))
+
+        st.subheader("④ オッズ帯別（買い目1点ごと）")
+        st.caption("どの配当帯の買い目が利益を出しているか。")
+        show_roi_table(summarize_bets(adf, "オッズ帯"), None)
+
+        st.subheader("⑤ 本線の点数別")
+        st.caption("本線を何点で買ったレースの成績が良いか。")
+        main_pts = (adf[adf["本線/穴目"] == "本線"].groupby("race_key")["買い目"].count().rename("本線の点数(点)"))
+        adf2 = adf.merge(main_pts, left_on="race_key", right_index=True, how="left")
+        adf2 = adf2[adf2["本線/穴目"] == "本線"]
+        adf2["本線の点数(点)"] = adf2["本線の点数(点)"].astype(int)
+        show_roi_table(summarize_by(adf2, ["本線の点数(点)"]))

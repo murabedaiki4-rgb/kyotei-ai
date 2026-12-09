@@ -15,13 +15,15 @@ WORKSHEET_NAME = "logs"
 RESULTS_SHEET = "results"        # 全レースの確定結果（3連単・払戻）。タブ4用
 LOCAL_KEY_PATH = "service_account.json"
 RESULT_COLUMNS = ["hd", "jcd", "競艇場", "rno", "3連単", "払戻金", "記録日時"]
+RACEINFO_SHEET = "race_info"     # 判断材料（各艇の展示・チルト・進入など）。1レース1行、中身はJSON
+RACEINFO_COLUMNS = ["hd", "jcd", "rno", "記録日時", "data"]
 _WS_CACHE: dict = {}
 
 COLUMNS = [
     "記録日時", "hd", "jcd", "競艇場", "rno",
     "区分", "買い目", "AI的中確率(%)", "直前オッズ", "期待値(EV)",
     "投資額", "確定済", "着順結果", "的中", "払戻金",
-    "買い目表記", "展開予想",
+    "買い目表記", "展開予想", "レースタイプ",
 ]
 
 SCOPES = [
@@ -134,7 +136,7 @@ def _read_all_df(ws=None) -> pd.DataFrame:
     df["払戻金"] = df["払戻金"].apply(lambda x: _to_int(x, 0))
     df["確定済"] = df["確定済"].astype(str).str.strip().str.upper().isin(["TRUE", "1", "YES"])
     df["的中"] = df["的中"].astype(str).str.strip().str.upper().isin(["TRUE", "1", "YES"])
-    for c in ["買い目表記", "展開予想"]:
+    for c in ["買い目表記", "展開予想", "レースタイプ"]:
         df[c] = df[c].astype(str).fillna("")
     df.attrs["sheet_header"] = sheet_header
     return df
@@ -157,6 +159,28 @@ def read_results() -> pd.DataFrame:
     df["rno"] = df["rno"].apply(lambda x: _to_int(x, 0))
     df["払戻金"] = df["払戻金"].apply(lambda x: _to_int(x, 0))
     return df.drop_duplicates(["hd", "jcd", "rno"], keep="last").reset_index(drop=True)
+
+
+def save_race_info(hd: str, jcd: str, rno: int, boats: list[dict]) -> None:
+    """判断材料を1レース1行で保存（中身は各艇の情報のJSON）"""
+    ws = _get_worksheet(RACEINFO_SHEET, RACEINFO_COLUMNS)
+    now_str = datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S")
+    ws.append_rows([[str(hd), str(jcd).zfill(2), int(rno), now_str, json.dumps(boats, ensure_ascii=False)]],
+                   value_input_option="RAW")
+
+
+def read_race_info() -> dict:
+    """{(hd, jcd, rno): [各艇の情報...]}"""
+    ws = _get_worksheet(RACEINFO_SHEET, RACEINFO_COLUMNS)
+    out = {}
+    for r in ws.get_all_values()[1:]:
+        if len(r) < 5:
+            continue
+        try:
+            out[(str(r[0]).strip(), str(r[1]).strip().zfill(2), _to_int(r[2], 0))] = json.loads(r[4])
+        except Exception:
+            continue
+    return out
 
 
 def _col_letter(idx0: int) -> str:
@@ -315,6 +339,7 @@ def save_predictions(
             "払戻金": 0,
             "買い目表記": str(row.get("買い目表記", "") or ""),
             "展開予想": str(row.get("展開予想", "") or ""),
+            "レースタイプ": str(row.get("レースタイプ", "") or ""),
         }
         new_rows.append([rec.get(h, "") for h in header])
 
