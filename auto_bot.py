@@ -256,7 +256,8 @@ def run_auto_bot(max_diff_min: float = 13.0, min_diff_min: float = 1.0, force_te
                       + (f" / 注目艇{info['focus']}号艇(チルト3度・外から1着{outer_record.get(info['focus'], (0, 0))[0]}回)" if info['focus'] else ""))
                 print(f"     本線 {main_form['notation']}（{main_form['count']}点）: {main_form.get('comment', '')}")
                 if ana_form:
-                    print(f"     穴目 {ana_form['notation']}（{ana_form['count']}点・{ana_form.get('scenario', '')}）: {ana_form.get('comment', '')}")
+                    print(f"     {ana_form.get('label', '穴目')} {ana_form['notation']}（{ana_form['count']}点・{ana_form.get('scenario', '')}"
+                          f"・平均{ana_form.get('avg_odds', 0)}倍）: {ana_form.get('comment', '')}")
                 saved = save_predictions(
                     hd=hd,
                     jcd=jcd_pad,

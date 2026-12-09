@@ -35,6 +35,10 @@ BET_CONFIG = {
     "outer_course_min": 4,        # …展示進入がこのコース以降で…
     "focus_min_outer_wins": 1,    # …過去の結果で4〜6コースからの1着がこの回数以上の選手だけ「注目艇」
     "focus_bonus": 1.3,           # 注目艇の展開は、モデルがチルトを知らない分だけ評価を上乗せ
+    # --- 狙い目（オッズが付いているのに当たる確率も高い穴目）---
+    "nerai_min_ev": 1.15,         # 平均期待値がこれ以上
+    "nerai_min_prob": 0.10,       # 合成的中率がこれ以上
+    "nerai_min_odds": 15.0,       # 買い目の平均オッズがこれ以上
     "bet_unit": 100,
 }
 
@@ -409,8 +413,18 @@ def build_formations(ev_df: pd.DataFrame, cfg: dict = BET_CONFIG,
         ana = _best_ana_scenario(lookup, boats, main, ranked, before_info, focus, has_odds, cfg)
         if ana:
             info["scenario"] = ana["scenario"]
+            odds_vals = [lookup[c][1] for c in ana["combos"] if lookup[c][1] > 0]
+            ana["avg_odds"] = round(sum(odds_vals) / len(odds_vals), 1) if odds_vals else 0.0
+            ana["label"] = "狙い目" if (
+                has_odds
+                and ana["avg_ev"] >= cfg["nerai_min_ev"]
+                and ana["sum_prob"] / 100 >= cfg["nerai_min_prob"]
+                and ana["avg_odds"] >= cfg["nerai_min_odds"]
+            ) else "穴目"
 
     make_comments(main, ana, info, before_info, names, boats, outer_record)
+    if ana and ana.get("label") == "狙い目" and ana.get("comment"):
+        ana["comment"] = "妙味あり！" + ana["comment"]
     return main, ana, info
 
 
@@ -418,7 +432,8 @@ def formations_to_picks(ev_df: pd.DataFrame, main: dict | None, ana: dict | None
                         race_type: str = "") -> pd.DataFrame:
     """ログ保存用: 買い方を1点ずつの行に展開（表記と展開予想も各行に持たせる）"""
     cat, note, comment = {}, {}, {}
-    ana_name = f"穴目（{ana['scenario']}）" if ana and ana.get("scenario") else "穴目"
+    base = ana.get("label", "穴目") if ana else "穴目"
+    ana_name = f"{base}（{ana['scenario']}）" if ana and ana.get("scenario") else base
     for form, name in [(main, "本線"), (ana, ana_name)]:
         if form:
             for c in form["combos"]:

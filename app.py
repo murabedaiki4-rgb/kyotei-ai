@@ -286,9 +286,10 @@ st.markdown("""
 def get_mascot_svg(size: int = 72, mood: str = "normal") -> str:
     """AIちゃん（クジラ）。mood="fierce" で穴目用のちょっと怖い顔"""
     body = "#1d4ed8" if mood == "fierce" else "#2563eb"
+    bg = {"fierce": "#fee2e2", "sparkle": "#fef3c7"}.get(mood, "#e0f2fe")
     common = (
         f'<svg width="{size}" height="{size}" viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg">'
-        f'<circle cx="60" cy="60" r="56" fill="{"#fee2e2" if mood == "fierce" else "#e0f2fe"}"/>'
+        f'<circle cx="60" cy="60" r="56" fill="{bg}"/>'
         '<path d="M14 92 Q35 84 60 92 T106 92 L106 110 Q60 122 14 110 Z" fill="#7dd3fc"/>'
         '<path d="M60 30 Q56 20 50 18 M60 30 Q60 18 60 14 M60 30 Q64 20 70 18" stroke="#38bdf8" stroke-width="4" fill="none" stroke-linecap="round"/>'
         '<circle cx="50" cy="16" r="3" fill="#38bdf8"/><circle cx="60" cy="12" r="3" fill="#38bdf8"/><circle cx="70" cy="16" r="3" fill="#38bdf8"/>'
@@ -297,7 +298,22 @@ def get_mascot_svg(size: int = 72, mood: str = "normal") -> str:
         '<path d="M22 72 Q40 88 60 88 Q82 88 90 72 Q78 80 58 80 Q36 80 22 72 Z" fill="#bfdbfe" stroke="#0f172a" stroke-width="2"/>'
         '<path d="M30 74 L30 82 M38 77 L38 85 M46 79 L46 87" stroke="#93c5fd" stroke-width="2"/>'
     )
-    if mood == "fierce":
+    if mood == "sparkle":
+        star = lambda x, y, r: (f'<path d="M{x} {y - r} L{x + r * 0.3} {y - r * 0.3} L{x + r} {y} L{x + r * 0.3} {y + r * 0.3} '
+                                f'L{x} {y + r} L{x - r * 0.3} {y + r * 0.3} L{x - r} {y} L{x - r * 0.3} {y - r * 0.3} Z" '
+                                f'fill="#facc15" stroke="#ca8a04" stroke-width="1"/>')
+        face = (
+            # 星の目
+            '<circle cx="40" cy="56" r="8" fill="#ffffff" stroke="#0f172a" stroke-width="2"/>'
+            '<circle cx="64" cy="56" r="8" fill="#ffffff" stroke="#0f172a" stroke-width="2"/>'
+            + star(40, 56, 6) + star(64, 56, 6) +
+            # 大きく笑う口
+            '<path d="M44 66 Q52 76 60 66 Z" fill="#f87171" stroke="#0f172a" stroke-width="2" stroke-linejoin="round"/>'
+            '<circle cx="31" cy="66" r="3.5" fill="#f9a8d4"/><circle cx="73" cy="66" r="3.5" fill="#f9a8d4"/>'
+            # まわりのキラキラ
+            + star(18, 30, 7) + star(100, 22, 6) + star(106, 84, 5) + star(14, 58, 4) + star(84, 30, 4)
+        )
+    elif mood == "fierce":
         face = (
             # 吊り上がった眉
             '<path d="M31 46 L47 52" stroke="#0f172a" stroke-width="4" stroke-linecap="round"/>'
@@ -594,7 +610,7 @@ def _group_notation(df: pd.DataFrame) -> str:
     return f"{''.join(map(str, g1))}-{''.join(map(str, g2))}-{''.join(map(str, g3))}"
 
 def _pick_row_html(label: str, color: str, df: pd.DataFrame | None, empty_text: str = "") -> str:
-    mood = "fierce" if label.startswith(("穴目", "狙い目")) else "normal"
+    mood = "sparkle" if label.startswith("狙い目") else ("fierce" if label.startswith("穴目") else "normal")
     side = (f'<div class="pick-side">{get_mascot_svg(56, mood)}'
             f'<div><span class="pick-tag" style="background:{color};">{label}</span></div></div>')
     if df is None or df.empty:
@@ -670,13 +686,14 @@ def render_locked_saved_picks(saved_df: pd.DataFrame, title: str = "AI予想"):
     cat_series = cat_series.replace("", "本線")
 
     main_df = saved_df[cat_series == "本線"]
-    is_ana = cat_series.str.startswith("穴目") | (cat_series == "狙い目")
+    is_ana = cat_series.str.startswith(("穴目", "狙い目"))
     ana_df = saved_df[is_ana]
     ana_label = str(ana_df["区分"].iloc[0]) if not ana_df.empty else "穴目"
 
     rows = _pick_row_html("本線", "#1d4ed8", main_df)
     if not ana_df.empty:  # 穴目がないレースは本線の段だけを出す
-        rows += _pick_row_html(ana_label, "#d97706", ana_df)
+        color = "#ca8a04" if ana_label.startswith("狙い目") else "#d97706"
+        rows += _pick_row_html(ana_label, color, ana_df)
     html = (f'<div class="pick-card"><div class="pick-head">{title}</div>{rows}'
             f'<div class="pick-meta" style="text-align:right; padding:4px 14px 8px;">🔒 確定: {rec_time}</div></div>')
     st.markdown(html, unsafe_allow_html=True)
@@ -820,7 +837,7 @@ def build_race_result_table(day_logs: pd.DataFrame, day_results: pd.DataFrame, j
             main_txt = _formation_notation(main_sub["買い目"].astype(str).tolist())
             if _first_text(main_sub, "買い目表記"):
                 main_txt = f"{_first_text(main_sub, '買い目表記')}（{len(main_sub)}点）"
-            ana_mask = cat.str.startswith("穴目") | (cat == "狙い目")
+            ana_mask = cat.str.startswith(("穴目", "狙い目"))
             ana_sub = sub[ana_mask]
             ana_txt = _formation_notation(ana_sub["買い目"].astype(str).tolist())
             if _first_text(ana_sub, "買い目表記"):
@@ -836,7 +853,8 @@ def build_race_result_table(day_logs: pd.DataFrame, day_results: pd.DataFrame, j
                 if hit.empty:
                     status = "❌ 不的中"
                 else:
-                    kind = "穴目" if str(hit["区分"].iloc[0]).startswith(("穴目", "狙い目")) else "本線"
+                    hc = str(hit["区分"].iloc[0])
+                    kind = "狙い目" if hc.startswith("狙い目") else ("穴目" if hc.startswith("穴目") else "本線")
                     status = f"🎯 {kind}的中"
 
         rows.append({
@@ -866,7 +884,9 @@ def prepare_analysis_df(logs: pd.DataFrame, cutoff_hd: str | None) -> pd.DataFra
     if df.empty:
         return df
     cat = df["区分"].astype(str)
-    df["本線/穴目"] = cat.where(cat == "本線", "穴目")
+    df["本線/穴目"] = "穴目"
+    df.loc[cat == "本線", "本線/穴目"] = "本線"
+    df.loc[cat.str.startswith("狙い目"), "本線/穴目"] = "狙い目"
     df["穴目の展開"] = cat.str.extract(r"（(.+)）", expand=False).fillna("（記録なし）")
     df.loc[df["本線/穴目"] == "本線", "穴目の展開"] = "-"
     df["レースタイプ"] = df["レースタイプ"].replace("", "（旧形式の記録）").fillna("（旧形式の記録）")
@@ -943,6 +963,7 @@ with st.sidebar:
 - **それ以外:** 本線 {BET_CONFIG['main_pts'][0]}〜{BET_CONFIG['main_pts'][1]}点 ＋ 穴目 {BET_CONFIG['ana_pts'][0]}〜{BET_CONFIG['ana_pts'][1]}点
 - **穴目:** 差し・まくり・まくり差し・カドまくり・2-3攻め流れBOX・外の伸び・総合 の展開をすべて比べ、的中率×期待値が最も良い展開を採用
 - **外の伸び:** チルト{BET_CONFIG['tilt_threshold']:.1f}度で{BET_CONFIG['outer_course_min']}コース以降、かつ過去に外コースから1着を取っている選手だけ。いれば本線が硬くても穴目を出す
+- **狙い目:** 穴目のうち、平均EV {BET_CONFIG['nerai_min_ev']:.2f}以上・合成的中率 {BET_CONFIG['nerai_min_prob']*100:.0f}%以上・平均オッズ {BET_CONFIG['nerai_min_odds']:.0f}倍以上のもの（キラキラのAIちゃん）
 - **買い方:** フォーメーション（例 1-23-234）・折り返し（例 3-156＝4、3＝4-156）・BOX を比べて最も良い形を採用。2着（1着）に複数入れた艇は必ず3着にも入れる
 - **展開予想:** 買い目の下に決まり手入りのひとことを表示
 - **全レース必ず予想を出します（見送りなし）**
@@ -1249,7 +1270,7 @@ with tab6:
         if n_races < 300:
             st.caption(f"⚠️ まだ {n_races} レース分しかないので、数字はかなりぶれます。各行100レース以上たまってから判断するのがおすすめです。")
 
-        st.subheader("① 本線と穴目")
+        st.subheader("① 本線・穴目・狙い目")
         show_roi_table(summarize_by(adf, ["本線/穴目"]))
 
         st.subheader("② レースのタイプ別")
@@ -1258,7 +1279,7 @@ with tab6:
 
         st.subheader("③ 穴目の展開別")
         st.caption("差し・まくり・まくり差し・カドまくり・攻め流れBOX・外の伸び・総合 のどれが当たっているか。")
-        show_roi_table(summarize_by(adf[adf["本線/穴目"] == "穴目"], ["穴目の展開"]))
+        show_roi_table(summarize_by(adf[adf["本線/穴目"] != "本線"], ["本線/穴目", "穴目の展開"]))
 
         st.subheader("④ オッズ帯別（買い目1点ごと）")
         st.caption("どの配当帯の買い目が利益を出しているか。")
