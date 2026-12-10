@@ -25,7 +25,8 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 
-from train import CACHE_DIR, FEATURE_COLS, add_race_features, trifecta_probs_from_scores
+from train import (CACHE_DIR, DATA_CSV, FEATURE_COLS, RACER_COLS, add_race_features, trifecta_probs_from_scores,
+                   add_racer_history_features)
 from predictor import BET_CONFIG, market_probs, blend_probs, build_formations, formations_to_picks
 from scraper import get_odds3t
 
@@ -52,7 +53,21 @@ _scraper.fetch_soup = _fetch_soup_session
 # ------------------------------------------------------------------
 # データ
 # ------------------------------------------------------------------
-def load_days(days: int) -> pd.DataFrame:
+def load_days(days: int, with_racer: bool = False) -> pd.DataFrame:
+    if with_racer:
+        # 選手の傾向は「そのレースより前の全成績」から作るので、1年分を読んで計算してから期間を切り出す
+        hist = pd.read_csv(DATA_CSV, dtype={"hd": str, "登録番号": str})
+        hist = add_racer_history_features(hist)
+        since = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d")
+        df = hist[hist["hd"].astype(str) >= since].copy()
+        if df.empty:
+            return df
+        df["hd"] = df["hd"].astype(str)
+        df["jcd"] = df["jcd"].astype(int)
+        df["rno"] = df["rno"].astype(int)
+        df["race_id"] = df["hd"] + "_" + df["jcd"].astype(str).str.zfill(2) + "_" + df["rno"].astype(str).str.zfill(2)
+        df = df[df.groupby("race_id")["枠番"].transform("count") == 6]
+        return df.sort_values(["hd", "jcd", "rno", "枠番"]).reset_index(drop=True)
     frames = []
     today = datetime.now()
     for d in range(1, days + 1):
@@ -99,9 +114,10 @@ def load_odds(hd: str, jcd: int, rno: int, fetch: bool) -> dict | None:
 # ------------------------------------------------------------------
 def ev_table(bundle, race: pd.DataFrame, odds_map: dict, cfg: dict) -> pd.DataFrame:
     feat = add_race_features(race.copy())
-    for col in FEATURE_COLS:
+    cols = bundle.get("features", FEATURE_COLS)
+    for col in cols:
         feat[col] = pd.to_numeric(feat[col], errors="coerce").fillna(0.0).astype(float)
-    scores = bundle["model"].predict(feat[FEATURE_COLS])
+    scores = bundle["model"].predict(feat[cols])
     boats = [int(b) for b in feat["枠番"].tolist()]
     p_model, p_win = trifecta_probs_from_scores(boats, scores, bundle["temps"])
     odds_map = {c: float(o) for c, o in odds_map.items() if o and float(o) > 0}
@@ -142,6 +158,7 @@ def simulate(bundle, df: pd.DataFrame, odds_all: dict, cfg: dict) -> pd.DataFram
             hit = p["買い目"] == result
             out.append({
                 "race_id": rid, "区分": str(p["区分"]).split("（")[0], "レースタイプ": info.get("type", ""),
+                "信頼度": p.get("信頼度", ""),
                 "買い目": p["買い目"], "投資額": int(p["投資額"]),
                 "払戻": int(round(pay_rate * int(p["投資額"]))) if hit else 0,
                 "払戻_100円": int(round(pay_rate * 100)) if hit else 0,
@@ -172,16 +189,20 @@ def summarize(res: pd.DataFrame, by: str | None = None) -> pd.DataFrame:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=14)
+    ap.add_argument("--model", default=MODEL_PATH, help="検証に使うモデル（例: kyotei_lgb_model_new.pkl）")
     ap.add_argument("--no-fetch", action="store_true")
     ap.add_argument("--variants", action="store_true", help="設定を変えた場合の比較もする（時間がかかる）")
     ap.add_argument("--set", action="append", default=[], metavar="項目=値",
                     help="設定を一時的に変えて検証（例: --set pts_solid1=8,12 --set solid1_obj=cover）。botの設定は変わらない")
+    ap.add_argument("--stop-at", default="", help="この時刻(HH:MM)になったらオッズ取得をやめて検証に進む（例: 07:00）")
     ap.add_argument("--since", default="", help="この日付(YYYYMMDD)以降のレースだけで成績を出す（オッズの取得は全期間）")
     args = ap.parse_args()
 
-    with open(MODEL_PATH, "rb") as f:
+    with open(args.model, "rb") as f:
         bundle = pickle.load(f)
-    df = load_days(args.days)
+    need_racer = any(c in bundle.get("features", []) for c in RACER_COLS)
+    print(f"モデル: {args.model}（選手の傾向: {'あり' if need_racer else 'なし'}）")
+    df = load_days(args.days, with_racer=need_racer)
     if df.empty:
         print("history_cache に該当期間のデータがありません。先に collect_bulk_history を実行してください。")
         return
@@ -192,11 +213,22 @@ def main():
         todo = sum(not os.path.exists(odds_path(r.hd, r.jcd, r.rno)) for r in races.itertuples())
         print(f"オッズ未取得: {todo} レース。Ctrl+Cで中断しても続きから取れます")
 
+    stop_at = None
+    if args.stop_at:
+        hh, mm = map(int, args.stop_at.split(":"))
+        stop_at = datetime.now().replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if stop_at <= datetime.now():
+            stop_at += timedelta(days=1)
+        print(f"オッズの取得は {stop_at:%m/%d %H:%M} までで止めます")
+    print(f"開始: {datetime.now():%m/%d %H:%M}")
     odds_all = {}
     t0, fetched = time.time(), 0
     try:
         for i, r in enumerate(races.itertuples(), 1):
             had = os.path.exists(odds_path(r.hd, r.jcd, r.rno))
+            if stop_at and not had and datetime.now() >= stop_at:
+                print(f"{stop_at:%H:%M} になったので、オッズの取得をやめて検証に進みます")
+                args.no_fetch = True
             o = load_odds(r.hd, r.jcd, r.rno, fetch=not args.no_fetch)
             if o:
                 odds_all[r.race_id] = o
@@ -243,6 +275,9 @@ def main():
     print(summarize(res, "区分").to_string())
     print("\n=== レースタイプ ===")
     print(summarize(res, "レースタイプ").to_string())
+    print("\n=== 信頼度 ===")
+    print(summarize(res, "信頼度").to_string())
+    print(f"終了: {datetime.now():%m/%d %H:%M}")
 
     res.to_csv("backtest_result.csv", index=False, encoding="utf-8-sig")
     print("\n1点ごとの結果を backtest_result.csv に保存しました。")

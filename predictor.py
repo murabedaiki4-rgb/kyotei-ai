@@ -44,7 +44,8 @@ BET_CONFIG = {
     "nerai_min_odds": 15.0,       # 買い目の平均オッズがこれ以上
     # --- 自分ルール①: 1の逃げ ＋ 人気薄の5・6号艇が3着 → 本線は 1-234-56 の6点だけ（1頭はほかに買わない）---
     "outer3_min_p1": 0.50,        # 1号艇の1着確率（AI）がこれ以上なら「逃げ優勢」
-    "outer3_ratio": 1.25,         # 1-234-56 の6点の確率が、モデル÷オッズでこの倍率以上なら「人気薄なのにデータ的には来る」
+    "outer3_ratio": 1.50,         # 本番（締切7〜8分前のオッズ）で検証の3倍出ていたため 1.25→1.50 に厳しくした
+    "_outer3_ratio_old": 1.25,         # 1-234-56 の6点の確率が、モデル÷オッズでこの倍率以上なら「人気薄なのにデータ的には来る」
     "outer3_min_prob": 0.06,      # 1-234-56 の6点のモデル確率の合計がこれ以上
     "outer3_each_ratio": 1.0,     # 5号艇・6号艇それぞれも、モデル÷オッズがこれ以上（片方だけ売れすぎは除く）
     "outer3_other_head_min": 0.20,  # 1以外の艇の1着確率がこれ以上なら、その艇が頭の穴目も買う
@@ -52,12 +53,42 @@ BET_CONFIG = {
     "sashi_min_share": 0.15,      # 1-2（2連単）の市場確率がこれ以上で、しかも全2連単で1番人気
     "sashi_ratio": 0.60,          # 2-1 の市場確率が 1-2 の0.6〜1/0.6倍なら「同じくらい売れている」
     "bet_unit": 100,
+    # --- 荒れそうなレース: 4艇BOX（24点・全部100円。このときだけ1レース2,000円を超えてよい）---
+    "box4_enabled": True,
+    "box4_max_p1": 0.35,          # 1着の一番手の確率（AI）がこれ未満なら「荒れそう」
+    "box4_min_odds": 15.0,        # BOXの24目すべてのオッズがこれを超えるときだけBOX（オッズがなければBOXにしない）
+    # --- 信頼度（レースごと・高/中/低）。買い目は変えず、ラベルを付けるだけ ---
+    #   期待回収率 = このレースの買い目を、この賭け金で買ったときの AI確率×オッズ の加重平均
+    "conf_high_er": 1.00,         # 期待回収率がこれ以上 → 高
+    "conf_low_er": 0.85,          # これ未満 → 低
+    "conf_high_types": ["1-234-56", "1・2着鉄板"],   # 検証で強かったレースタイプ → 高
+    "conf_low_types": ["2差し警戒"],                  # 検証で弱かったレースタイプ → 低
     # --- 賭け金の配分（1レースの上限の中で、どれが当たってもトリガミにならないように）---
     "race_budget": 2000,          # 1レースの上限（円）
     "gami_margin": 1.10,          # 払戻がレース合計のこの倍率以上になるように（締切までのオッズ下落に備えて1割の余裕）
-    "stake_ev_min": 1.0,          # トリガミ対策のあと予算が余れば、期待値がこれ以上の買い目を厚くする
+    "stake_ev_min": 99.0,         # 予算が余っても期待値で上乗せしない（人気薄に厚張りになるため停止。1.0で再開）
     "stake_max_per_combo": 1000,  # 1点あたりの上限（円）
 }
+
+
+def race_confidence(picks: pd.DataFrame, race_type: str, cfg: dict = BET_CONFIG) -> str:
+    """レースの信頼度（高・中・低）。検証で弱いレースタイプは低、強いタイプは高。
+    それ以外は「期待回収率」（AI確率×オッズを賭け金で加重平均）で決める。オッズがなければ中"""
+    if race_type in cfg["conf_low_types"]:
+        return "低"
+    if race_type in cfg["conf_high_types"]:
+        return "高"
+    odds = pd.to_numeric(picks["直前オッズ"], errors="coerce").fillna(0)
+    if not (odds > 0).all():
+        return "中"
+    p = pd.to_numeric(picks["AI的中確率(%)"], errors="coerce").fillna(0) / 100
+    stake = pd.to_numeric(picks.get("投資額", pd.Series(100, index=picks.index)), errors="coerce").fillna(100)
+    er = float((p * odds * stake).sum() / max(stake.sum(), 1))
+    if er >= cfg["conf_high_er"]:
+        return "高"
+    if er < cfg["conf_low_er"]:
+        return "低"
+    return "中"
 
 
 def allocate_stakes(picks: pd.DataFrame, cfg: dict = BET_CONFIG) -> pd.Series:
@@ -78,7 +109,7 @@ def allocate_stakes(picks: pd.DataFrame, cfg: dict = BET_CONFIG) -> pd.Series:
     evs = [float(x or 0) for x in picks["期待値(EV)"].tolist()]
     st_ = [unit] * n
     cats = picks["区分"].astype(str).tolist() if "区分" in picks.columns else ["本線"] * n
-    if "レースタイプ" in picks.columns and picks["レースタイプ"].astype(str).isin(["1-234-56", "1着鉄板"]).any():
+    if "レースタイプ" in picks.columns and picks["レースタイプ"].astype(str).isin(["1-234-56", "1着鉄板", "混戦BOX"]).any():
         # 1-234-56 と 1着鉄板 のレースは全部100円（検証で、配分すると回収率が下がったため）
         return pd.Series(st_, index=picks.index)
     adj = [k for k in range(n) if cats[k] == "本線"]  # 金額を動かすのは本線だけ
@@ -140,10 +171,11 @@ def blend_probs(p_model: dict, p_market: dict, w: float) -> dict:
 
 
 def predict_trifecta_ev(model_bundle, race_boats: pd.DataFrame, before_info: dict, odds_map: dict, jcd: str,
-                        cfg: dict = BET_CONFIG) -> pd.DataFrame:
+                        cfg: dict = BET_CONFIG, profiles: dict | None = None) -> pd.DataFrame:
     check_model_bundle(model_bundle)
-    feat_df = build_features(race_boats, before_info, jcd)
-    scores = model_bundle["model"].predict(feat_df[FEATURE_COLS])
+    feat_df = build_features(race_boats, before_info, jcd, profiles)
+    cols = model_bundle.get("features", FEATURE_COLS)  # モデルが学習した特徴量だけ使う（旧モデルでも動く）
+    scores = model_bundle["model"].predict(feat_df[cols])
     boats = [int(b) for b in feat_df["枠番"].tolist()]
     p_model, p_win = trifecta_probs_from_scores(boats, scores, model_bundle["temps"])
 
@@ -211,6 +243,16 @@ def _iter_structures(boats: list, g1_cands: list, allow_fold: bool = True):
                 yield ("fold1", combos, f"{a}-{_j(S)}={b}", set(S) | {b},
                        {"g1": [a], "g2": sorted(set(S) | {b}), "g3": sorted(set(S) | {b}),
                         "axis": b, "others": sorted(S)})
+            # 2行の本線: 「a-S1-b」（bが3着）と「a-b-S2」（bが2着）で相手を変える。例: 1-234-5 / 1-5-2346
+            subs = _all_subsets(rest, 1, 4)
+            for S1 in subs:
+                for S2 in subs:
+                    if set(S1) == set(S2):
+                        continue  # 同じなら上の 3-156=4 と同じ
+                    combos = [f"{a}-{x}-{b}" for x in S1] + [f"{a}-{b}-{x}" for x in S2]
+                    yield ("fold1x", combos, f"{a}-{_j(S1)}-{b} / {a}-{b}-{_j(S2)}", set(S1) | {b},
+                           {"g1": [a], "g2": sorted(set(S1) | {b}), "g3": sorted(set(S2) | {b}),
+                            "axis": b, "others": sorted(set(S1) | set(S2))})
             # 1・2着の裏表は、2艇とも1着候補のときだけ（1着候補でない艇を1着にしない）
             if b not in g1_cands:
                 continue
@@ -398,7 +440,9 @@ def make_comments(main: dict | None, ana: dict | None, info: dict, before_info: 
     if main:
         firsts = main["g1"]
         a = firsts[0] if len(firsts) == 1 else None
-        if main.get("kind") == "outer3":
+        if info.get("type") == "混戦BOX":
+            main["comment"] = f"混戦模様！{'・'.join(str(b) for b in main['g1'])}号艇の4艇で、順番はどれでも的中"
+        elif main.get("kind") == "outer3":
             main["comment"] = f"{nm(1)}の逃げ！2着は2・3・4号艇、人気薄の5・6号艇が3着に粘る"
         elif main.get("kind") == "sashi_ura":
             main["comment"] = (f"1-2が売れすぎ！{nm(1)}の逃げなら{nm(2)}は3着まで、"
@@ -587,8 +631,18 @@ def build_formations(ev_df: pd.DataFrame, cfg: dict = BET_CONFIG,
         return sum_prob * (avg_ev ** 0.5)
 
     main = None
+    # 荒れそう（1着の一番手でも35%未満）→ AIの1着確率の上位4艇でBOX（24点・各100円）
+    if cfg.get("box4_enabled") and p1 < cfg["box4_max_p1"] and len(ranked) >= 4:
+        top4 = sorted(ranked[:4])
+        combos = [f"{x}-{y}-{z}" for x in top4 for y in top4 for z in top4 if len({x, y, z}) == 3]
+        min_odds = cfg.get("box4_min_odds", 0)
+        odds_ok = (min_odds <= 0) or (has_odds and all(c in lookup and lookup[c][1] > min_odds for c in combos))
+        if all(c in lookup for c in combos) and odds_ok:
+            main = _form_from_combos(combos, lookup, notation=f"{_j(top4)}BOX", kind="box")
+            main.update({"g1": top4, "g2": top4, "g3": top4})
+            info["type"] = "混戦BOX"
     # 自分ルール①: 1の逃げ優勢＋人気薄の5・6号艇が3着に来そう → 本線は 1-234-56 の6点だけ
-    outer3 = _rule_outer3(ev_df, lookup, boats, has_odds, cfg)
+    outer3 = _rule_outer3(ev_df, lookup, boats, has_odds, cfg) if main is None else None
     if outer3:
         main = outer3
         info["type"] = "1-234-56"
@@ -672,4 +726,5 @@ def formations_to_picks(ev_df: pd.DataFrame, main: dict | None, ana: dict | None
     picks["展開予想"] = picks["買い目"].map(comment)
     picks["レースタイプ"] = race_type
     picks["投資額"] = allocate_stakes(picks)
+    picks["信頼度"] = race_confidence(picks, race_type)
     return picks.reset_index(drop=True)

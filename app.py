@@ -355,6 +355,16 @@ def render_mascot(message: str):
     )
     st.markdown(html, unsafe_allow_html=True)
 
+def refund_boats_of(combos: list, refund_flags: list) -> list:
+    """返還になった艇: 返還の買い目には出てくるが、返還でない買い目には一度も出てこない艇"""
+    ref = [str(c).split("-") for c, f in zip(combos, refund_flags) if f]
+    other = {b for c, f in zip(combos, refund_flags) if not f for b in str(c).split("-")}
+    boats = {b for c in ref for b in c} - other
+    if not other and ref:  # 全部が返還のときは、全部の買い目に共通する艇
+        boats = set(ref[0]).intersection(*map(set, ref))
+    return sorted(int(b) for b in boats if b and b in "123456")
+
+
 def boat_badge_html(boat_no: int, small: bool = False) -> str:
     c = BOAT_COLORS.get(int(boat_no), {"bg": "#eee", "fg": "#000", "border": "#ccc"})
     cls = "boat-badge-sm" if small else "boat-badge"
@@ -434,18 +444,25 @@ def render_today_hit_races(day_logs: pd.DataFrame):
         if settled_mask.any():
             df = df[settled_mask].copy()
 
-    is_hit = df["_payout"] > 0
     if "的中" in df.columns:
-        hit_flag = df["的中"].astype(str).str.lower().isin(["true", "1", "yes", "的中", "hit"])
-        is_hit = is_hit | hit_flag
+        is_hit = df["的中"].astype(str).str.lower().isin(["true", "1", "yes", "的中", "hit"])
+    else:
+        is_hit = df["_payout"] > 0
+    # 返還（欠場・フライング・出遅れの艇を含む買い目）: 的中ではないが賭け金が戻っている行
+    df["_refund"] = (~is_hit) & (df["_payout"] > 0)
+    race_rows = df.groupby("_race_key").size().to_dict()
+    race_refunds = df[df["_refund"]].groupby("_race_key").size().to_dict()
 
-    hit_df = df[is_hit].copy()
+    race_refund_boats = {k: refund_boats_of(g[combo_col].tolist(), g["_refund"].tolist())
+                         for k, g in df[df["_race_key"].isin(race_refunds)].groupby("_race_key")}
+
+    hit_df = df[is_hit | df["_refund"]].copy()
     if hit_df.empty:
         st.caption("本日の的中レースはまだありません。")
         return
 
     hit_df["_race_label"] = hit_df["_rno_num"].apply(lambda n: f"{n}R" if n > 0 else "-")
-    hit_df["_combo"] = hit_df[combo_col].astype(str).str.strip()
+    hit_df["_combo"] = hit_df[combo_col].astype(str).str.strip().where(~hit_df["_refund"], "")
 
     grouped = (
         hit_df.groupby(["_race_key", "_venue", "_rno_num", "_race_label"], sort=False, as_index=False)
@@ -462,8 +479,18 @@ def render_today_hit_races(day_logs: pd.DataFrame):
         payout_val = int(r["_payout"])
         plus_bag = '<span title="収支プラス" style="margin-right:4px;">💰</span>' if (payout_val - race_invest_val) > 0 else ""
         payout_color = _get_payout_color(payout_val)
-        combo_badges = render_combo_badges_html(r["_hit_combos"])
-
+        n_ref = int(race_refunds.get(race_key, 0))
+        refund_html = ""
+        if n_ref:
+            rb = race_refund_boats.get(race_key, [])
+            icons = "".join(boat_badge_html(b) for b in rb)
+            refund_html = (f'<div style="margin-top:4px; white-space:nowrap;">{icons}'
+                           f'<span style="color:#64748b; font-size:12px; margin-left:3px;">返還</span></div>')
+        if r["_hit_combos"]:
+            # 的中の買い目が1行目、返還は2行目（スマホで崩れないように）
+            combo_badges = f'<div>{render_combo_badges_html(r["_hit_combos"])}</div>{refund_html}'
+        else:
+            combo_badges = refund_html
         rows_html.append(
             f"<tr>"
             f"<td style='font-weight:700;'>{r['_venue']}</td>"
@@ -738,6 +765,12 @@ def render_locked_saved_picks(saved_df: pd.DataFrame, title: str = "AI予想"):
     if not ana_df.empty:  # 穴目がないレースは本線の段だけを出す
         color = "#ca8a04" if ana_label.startswith("狙い目") else "#d97706"
         rows += _pick_row_html(ana_label, color, ana_df)
+    conf = str(saved_df["信頼度"].iloc[0]).strip() if "信頼度" in saved_df.columns else ""
+    if conf in ("高", "中", "低"):
+        bg = {"高": "#16a34a", "中": "#d97706", "低": "#64748b"}[conf]
+        title = (f'{title}<span style="display:inline-block; margin-left:8px; background:{bg}; color:#fff; '
+                 f'border-radius:999px; padding:1px 10px; font-size:0.8em; vertical-align:middle; '
+                 f'white-space:nowrap;">信頼度 {conf}</span>')
     html = (f'<div class="pick-card"><div class="pick-head">{title}</div>{rows}'
             f'<div class="pick-meta" style="text-align:right; padding:4px 14px 8px;">🔒 確定: {rec_time}</div></div>')
     st.markdown(html, unsafe_allow_html=True)
@@ -1202,7 +1235,12 @@ with tab3:
     today_hd_str = now_jst().strftime("%Y%m%d")
     render_mascot(f"本日（{today_hd_str}）の公式買い目と結果を集計して、当日の的中率・回収率を表示するよ！（結果の照合はBotが1分ごとに行っているよ）")
 
-    venue_df, day_logs = get_daily_venue_stats(today_hd_str, df=logs_df)
+    conf_sel = st.radio("信頼度で絞り込む", ["全体", "高", "中", "低"], horizontal=True, key="t3_conf",
+                        help="信頼度は12/10から記録しています。それより前のレースは「全体」にだけ入ります")
+    t3_logs = logs_df
+    if conf_sel != "全体" and not logs_df.empty and "信頼度" in logs_df.columns:
+        t3_logs = logs_df[logs_df["信頼度"].astype(str) == conf_sel]
+    venue_df, day_logs = get_daily_venue_stats(today_hd_str, df=t3_logs)
     if venue_df is None:
         venue_df = pd.DataFrame()
 

@@ -146,6 +146,38 @@ def load_racer_stats(hd: str) -> dict:
     return {"outer": outer, "course": course}
 
 
+def load_racer_profiles(hd: str, need: bool) -> dict | None:
+    """AIの判断材料「選手の傾向」（平均ST・コース別成績・まくり/差しの勝率）を1日1回だけ作って保存する。
+    race_history.csv（1年分）＋ それより新しい history_cache の日を使う。今日の結果は使わない"""
+    if not need:
+        return None
+    path = os.path.join(STATS_DIR, f"{hd}_profiles.json")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    from train import DATA_CSV, CACHE_DIR, build_racer_profiles
+    frames = []
+    if os.path.exists(DATA_CSV):
+        frames.append(pd.read_csv(DATA_CSV, dtype={"hd": str, "登録番号": str}))
+    last = frames[0]["hd"].astype(str).max() if frames else "00000000"
+    for fp in sorted(glob.glob(os.path.join(CACHE_DIR, "*.csv"))):
+        day = os.path.basename(fp)[:8]
+        if last < day < hd:
+            d = pd.read_csv(fp, dtype={"hd": str, "登録番号": str})
+            if "決まり手" in d.columns and "本番ST" in d.columns:
+                frames.append(d)
+    if not frames:
+        return {}
+    hist = pd.concat(frames, ignore_index=True)
+    hist = hist[hist["hd"].astype(str) < hd]
+    prof = build_racer_profiles(hist)
+    os.makedirs(STATS_DIR, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(prof, f, ensure_ascii=False)
+    print(f"  -> 選手の傾向を集計: {len(prof)}人（〜{hist['hd'].astype(str).max()}）")
+    return prof
+
+
 def build_race_info(boats_df: pd.DataFrame, before: dict, outer_record: dict,
                     course_stats: dict | None = None) -> list[dict]:
     """カードの下に出す判断材料（各艇）"""
@@ -236,6 +268,12 @@ def run_auto_bot(max_diff_min: float = 13.0, min_diff_min: float = 1.0, force_te
         print(f"  -> 選手成績の集計エラー: {e}")
         racer_stats = {"outer": {}, "course": {}}
     outer_stats = racer_stats["outer"]
+    from train import RACER_COLS
+    try:
+        profiles = load_racer_profiles(hd, any(c in model_bundle.get("features", []) for c in RACER_COLS))
+    except Exception as e:
+        print(f"  -> 選手の傾向の集計エラー（傾向なしで予想）: {e}")
+        profiles = {}
     active_jcds = sorted(schedule.keys()) or get_today_active_venues(hd)
     print(f"  -> 本日開催場 ({len(active_jcds)}場): {[JCD_MAP.get(j, j) for j in active_jcds]}")
 
@@ -287,7 +325,7 @@ def run_auto_bot(max_diff_min: float = 13.0, min_diff_min: float = 1.0, force_te
                 if not odds_map:
                     print("     3連単オッズ未取得 → AI確率のみでフォーメーションを作成")
 
-                ev_df = predict_trifecta_ev(model_bundle, race["boats"], before, odds_map, jcd_pad)
+                ev_df = predict_trifecta_ev(model_bundle, race["boats"], before, odds_map, jcd_pad, profiles=profiles)
                 names = dict(zip(race["boats"]["枠番"].astype(int), race["boats"]["選手名"].astype(str)))
                 outer_record = {int(b): outer_stats.get(str(reg), (0, 0))
                                 for b, reg in zip(race["boats"]["枠番"], race["boats"]["登録番号"])}
@@ -334,6 +372,30 @@ def run_auto_bot(max_diff_min: float = 13.0, min_diff_min: float = 1.0, force_te
 
     print(f"完了: 新規記録 {recorded_races} レース")
 
+BACKTEST_FLAG = "run_backtest.flag"     # このファイルがあると、夜に1回だけ backtest.py を裏で起動する
+BACKTEST_START = (21, 30)               # 21:30以降（レースが終わってから）
+BACKTEST_ARGS = ["--days", "25", "--stop-at", "07:00"]
+
+
+def maybe_launch_backtest():
+    """合図のファイル（run_backtest.flag）があり、21:30〜翌0時なら backtest.py を画面なしで起動する。
+    起動したら合図のファイルを消すので、1回だけ動く。進み具合は bot_logs/backtest_日付.log"""
+    if not os.path.exists(BACKTEST_FLAG):
+        return
+    now = datetime.now(JST)
+    if (now.hour, now.minute) < BACKTEST_START:
+        return
+    import subprocess
+    os.remove(BACKTEST_FLAG)
+    log_path = os.path.join(LOG_DIR, f"backtest_{now:%Y%m%d}.log")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    with open(log_path, "a", encoding="utf-8") as lf:
+        subprocess.Popen([sys.executable, "backtest.py", *BACKTEST_ARGS], cwd=BASE_DIR, stdout=lf,
+                         stderr=subprocess.STDOUT, env=env,
+                         creationflags=0x08000000 | 0x00000200)  # 画面を出さない・botとは別に動く
+    print(f"  -> 検証（backtest.py）を裏で起動しました → {log_path}")
+
+
 if __name__ == "__main__":
     os.chdir(BASE_DIR)
     os.makedirs(LOG_DIR, exist_ok=True)
@@ -344,6 +406,10 @@ if __name__ == "__main__":
         print(f"[{datetime.now(JST):%H:%M:%S}] 前回の処理がまだ実行中のためスキップ")
         sys.exit(0)
     try:
+        try:
+            maybe_launch_backtest()
+        except Exception as e:
+            print(f"  -> 検証の起動に失敗: {e}")
         run_auto_bot()
     except Exception:
         print("❌ Botが異常終了しました")

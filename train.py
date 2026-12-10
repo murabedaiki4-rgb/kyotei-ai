@@ -28,10 +28,117 @@ BASE_COLS = [
     "枠番", "展示進入", "jcd", "級別数値", "全国勝率", "全国2連率", "当地勝率",
     "モーター2連率", "展示タイム", "風速", "波高",
 ]
-FEATURE_COLS = BASE_COLS + [
+LEGACY_FEATURE_COLS = BASE_COLS + [
     "勝率_レース内差", "当地勝率_レース内差", "モーター_レース内差",
     "展示タイム_レース内差", "展示タイム順位", "勝率順位", "進入変化",
 ]
+# 選手の過去の傾向（そのレースより前の成績だけで計算。学習と予想で同じ定義）
+RACER_COLS = [
+    "平均ST_個人", "ST安定度", "コース1着率_個人", "コース3連対率_個人",
+    "まくり勝率_個人", "差し勝率_個人", "平均ST_レース内差", "内側とのST差",
+]
+FEATURE_COLS = LEGACY_FEATURE_COLS + RACER_COLS
+
+RACER_ST_WINDOW = 30          # 平均STは直近30走（フライングは除く）
+RACER_SHRINK = 10             # 出走が少ない選手は全体の平均に寄せる強さ（出走10回分）
+COURSE_BASE_W1 = {1: 0.55, 2: 0.14, 3: 0.12, 4: 0.10, 5: 0.06, 6: 0.03}
+COURSE_BASE_TOP3 = {1: 0.80, 2: 0.55, 3: 0.50, 4: 0.45, 5: 0.35, 6: 0.22}
+BASE_MAKURI, BASE_SASHI = 0.05, 0.03   # 2〜6コースからの出走のうち、まくり(まくり差し含む)/差しで勝つ割合
+DEFAULT_ST, DEFAULT_ST_STD = 0.16, 0.05
+
+
+def _shrink(k_success, n, base):
+    return (k_success + RACER_SHRINK * base) / (n + RACER_SHRINK)
+
+
+def add_racer_history_features(df: pd.DataFrame) -> pd.DataFrame:
+    """学習・検証用: 各行（1艇）に、その選手の「このレースより前」の傾向を付ける。
+    同じ日の後のレースや未来のレースの結果は一切使わない"""
+    df = df.copy()
+    if "本番ST" not in df.columns or "決まり手" not in df.columns:
+        raise RuntimeError("race_history.csv に本番ST・決まり手がありません。データを取り直してください。")
+    df["_ord"] = np.arange(len(df))
+    df = df.sort_values(["登録番号", "hd", "rno"], kind="mergesort")
+    c = pd.to_numeric(df["展示進入"], errors="coerce").fillna(df["枠番"]).astype(int)
+    won = (df["着順"] == 1)
+    km = df["決まり手"].fillna("").astype(str)
+    st_ok = df["本番ST"].where(df["フライング"] == 0)
+
+    reg = df["登録番号"]
+    # スタート: 直近30走の平均とばらつき（今回のレースは含めない）
+    prev_st = st_ok.groupby(reg).shift(1)
+    df["平均ST_個人"] = prev_st.groupby(reg).transform(lambda x: x.rolling(RACER_ST_WINDOW, min_periods=3).mean())
+    df["ST安定度"] = prev_st.groupby(reg).transform(lambda x: x.rolling(RACER_ST_WINDOW, min_periods=5).std())
+
+    # 今回のコースでの成績（これまでの通算）
+    key = [reg, c]
+    n_c = df.groupby(key).cumcount()
+    w1_c = won.astype(int).groupby(key).cumsum() - won.astype(int)
+    t3 = (df["着順"] <= 3).astype(int)
+    t3_c = t3.groupby(key).cumsum() - t3
+    df["コース1着率_個人"] = _shrink(w1_c, n_c, c.map(COURSE_BASE_W1))
+    df["コース3連対率_個人"] = _shrink(t3_c, n_c, c.map(COURSE_BASE_TOP3))
+
+    # 決まり手の傾向（2〜6コースから出たときに、まくり/差しで勝つ割合。これまでの通算）
+    outer = (c >= 2).astype(int)
+    mk = (won & (c >= 2) & km.isin(["まくり", "まくり差し"])).astype(int)
+    ss = (won & (c >= 2) & (km == "差し")).astype(int)
+    n_o = outer.groupby(reg).cumsum() - outer
+    df["まくり勝率_個人"] = _shrink(mk.groupby(reg).cumsum() - mk, n_o, BASE_MAKURI)
+    df["差し勝率_個人"] = _shrink(ss.groupby(reg).cumsum() - ss, n_o, BASE_SASHI)
+
+    df = df.sort_values("_ord").drop(columns="_ord")
+    df["平均ST_個人"] = df["平均ST_個人"].fillna(DEFAULT_ST)
+    df["ST安定度"] = df["ST安定度"].fillna(DEFAULT_ST_STD)
+    return df
+
+
+def build_racer_profiles(hist: pd.DataFrame) -> dict:
+    """予想用: 過去の結果から選手ごとの傾向をまとめる（add_racer_history_features と同じ定義）"""
+    hist = hist.sort_values(["hd", "rno"], kind="mergesort")
+    c = pd.to_numeric(hist["展示進入"], errors="coerce").fillna(hist["枠番"]).astype(int)
+    hist = hist.assign(_c=c, _won=(hist["着順"] == 1), _t3=(hist["着順"] <= 3),
+                       _km=hist["決まり手"].fillna("").astype(str))
+    prof = {}
+    for reg, g in hist.groupby("登録番号", sort=False):
+        last = g.tail(RACER_ST_WINDOW)               # 学習と同じく「直近30走」からフライングを除く
+        st = last.loc[last["フライング"] == 0, "本番ST"]
+        course = {}
+        for cc, gc in g.groupby("_c"):
+            course[int(cc)] = [int(len(gc)), int(gc["_won"].sum()), int(gc["_t3"].sum())]
+        o = g[g["_c"] >= 2]
+        prof[str(reg)] = {
+            "st_mean": float(st.mean()) if len(st) >= 3 else None,
+            "st_std": float(st.std()) if len(st) >= 5 else None,
+            "course": course,
+            "outer_n": int(len(o)),
+            "makuri": int((o["_won"] & o["_km"].isin(["まくり", "まくり差し"])).sum()),
+            "sashi": int((o["_won"] & (o["_km"] == "差し")).sum()),
+        }
+    return prof
+
+
+def apply_racer_profiles(df: pd.DataFrame, profiles: dict | None) -> pd.DataFrame:
+    """予想用: 1レース分のDataFrame（登録番号・展示進入あり）に選手の傾向の列を付ける"""
+    df = df.copy()
+    rows = []
+    for _, r in df.iterrows():
+        p = (profiles or {}).get(str(r.get("登録番号", "")), {})
+        c = int(r["展示進入"]) if pd.notna(r.get("展示進入")) else int(r["枠番"])
+        n, w1, t3 = (p.get("course", {}).get(c) or p.get("course", {}).get(str(c)) or [0, 0, 0])
+        no = p.get("outer_n", 0)
+        rows.append({
+            "平均ST_個人": p.get("st_mean") if p.get("st_mean") is not None else DEFAULT_ST,
+            "ST安定度": p.get("st_std") if p.get("st_std") is not None else DEFAULT_ST_STD,
+            "コース1着率_個人": _shrink(w1, n, COURSE_BASE_W1.get(c, 0.1)),
+            "コース3連対率_個人": _shrink(t3, n, COURSE_BASE_TOP3.get(c, 0.4)),
+            "まくり勝率_個人": _shrink(p.get("makuri", 0), no, BASE_MAKURI),
+            "差し勝率_個人": _shrink(p.get("sashi", 0), no, BASE_SASHI),
+        })
+    extra = pd.DataFrame(rows, index=df.index)
+    for col in extra.columns:
+        df[col] = extra[col].astype(float)
+    return df
 
 
 def add_race_features(df: pd.DataFrame, group_col: str | None = None) -> pd.DataFrame:
@@ -55,10 +162,19 @@ def add_race_features(df: pd.DataFrame, group_col: str | None = None) -> pd.Data
     df["展示タイム順位"] = _rank("展示タイム", True)
     df["勝率順位"] = _rank("全国勝率", False)
     df["進入変化"] = (df["展示進入"] - df["枠番"]).astype(float)
+    if "平均ST_個人" in df.columns:
+        df["平均ST_レース内差"] = _diff("平均ST_個人")
+        # 内側（1つ内のコース）の艇と比べて、平均STがどれだけ速いか（＋なら自分が速い＝まくりやすい）
+        key = df[group_col].astype(str) if group_col else pd.Series("r", index=df.index)
+        cpos = pd.to_numeric(df["展示進入"], errors="coerce")
+        lut = dict(zip(zip(key, cpos), df["平均ST_個人"]))
+        inner = [lut.get((k, cc - 1)) for k, cc in zip(key, cpos)]
+        df["内側とのST差"] = [float(i - s_) if i is not None and pd.notna(i) else 0.0
+                           for i, s_ in zip(inner, df["平均ST_個人"])]
     return df
 
 
-def build_features(df_boats: pd.DataFrame, before_info: dict, jcd: str) -> pd.DataFrame:
+def build_features(df_boats: pd.DataFrame, before_info: dict, jcd: str, profiles: dict | None = None) -> pd.DataFrame:
     """予想時：1レース分（最大6艇）の特徴量DataFrameを生成"""
     ex_df = pd.DataFrame.from_dict(before_info["ex_data"], orient="index").reset_index().rename(columns={"index": "枠番"})
     df = pd.merge(df_boats, ex_df, on="枠番", how="left")
@@ -76,6 +192,7 @@ def build_features(df_boats: pd.DataFrame, before_info: dict, jcd: str) -> pd.Da
 
     df["展示タイム"] = df["展示タイム"].fillna(df["展示タイム"].mean()).fillna(6.80)
     df["展示進入"] = df["展示進入"].fillna(df["枠番"])
+    df = apply_racer_profiles(df, profiles)
 
     df = add_race_features(df)
     for col in FEATURE_COLS:
@@ -540,6 +657,7 @@ def parse_k_file(text: str, hd: str, b_map: dict) -> list:
     wind_speed = 0
     wave_height = 0
     race_boats = []
+    kimarite = ""
 
     jcd_rev = {v: k for k, v in JCD_MAP.items()}
 
@@ -559,10 +677,17 @@ def parse_k_file(text: str, hd: str, b_map: dict) -> list:
         r_match = re.match(r"^\s*(\d{1,2})R\s+", line)
         if r_match and current_jcd:
             if len(race_boats) == 6:
-                rows.extend(_finalize_race(race_boats, hd, current_jcd, current_rno, wind_speed, wave_height, b_map))
+                rows.extend(_finalize_race(race_boats, hd, current_jcd, current_rno, wind_speed, wave_height, b_map, kimarite))
             current_rno = int(r_match.group(1))
             race_boats = []
+            kimarite = ""
             wind_speed, wave_height = _parse_k_race_header(line)
+            continue
+
+        # 決まり手は各レースの見出し行（「着 艇 登番 … ﾚｰｽﾀｲﾑ 逃げ」）の末尾にある
+        if "ﾚｰｽﾀｲﾑ" in line and current_rno:
+            km = re.search(r"ﾚｰｽﾀｲﾑ\s*(\S+)", line)
+            kimarite = km.group(1).strip("　 ") if km else ""
             continue
 
         m = re.match(
@@ -579,16 +704,20 @@ def parse_k_file(text: str, hd: str, b_map: dict) -> list:
                 "展示タイム": float(m.group(4)),
                 # 注意: Kファイルの進入は「本番の進入コース」。展示進入とほぼ一致するので代用している。
                 "展示進入": int(m.group(5)),
-                # 本番のスタートタイミング(m.group(6))はレース結果そのものなので特徴量に使わない
+                # 本番のスタートタイミング。このレースの特徴量には使わない（結果そのもの）。
+                # 選手の「過去のスタート傾向」を作るためだけに保存する
+                "本番ST": float(m.group(6).replace("F", "")),
+                "フライング": 1 if m.group(6).startswith("F") else 0,
             })
 
     if len(race_boats) == 6 and current_jcd and current_rno:
-        rows.extend(_finalize_race(race_boats, hd, current_jcd, current_rno, wind_speed, wave_height, b_map))
+        rows.extend(_finalize_race(race_boats, hd, current_jcd, current_rno, wind_speed, wave_height, b_map, kimarite))
 
     return rows
 
 
-def _finalize_race(boats: list, hd: str, jcd: str, rno: int, wind: int, wave: int, b_map: dict) -> list:
+def _finalize_race(boats: list, hd: str, jcd: str, rno: int, wind: int, wave: int, b_map: dict,
+                   kimarite: str = "") -> list:
     df = pd.DataFrame(boats).sort_values("枠番").reset_index(drop=True)
     if len(df) != 6:
         return []
@@ -605,6 +734,7 @@ def _finalize_race(boats: list, hd: str, jcd: str, rno: int, wind: int, wave: in
     df["rno"] = rno
     df["風速"] = wind
     df["波高"] = wave
+    df["決まり手"] = kimarite  # レースの決まり手（1着艇の勝ち方）。選手の傾向づくり専用
     return df.to_dict("records")
 
 
@@ -614,7 +744,10 @@ def load_day(dt: datetime) -> pd.DataFrame:
     hd = dt.strftime("%Y%m%d")
     cache_path = os.path.join(CACHE_DIR, f"{hd}.csv")
     if os.path.exists(cache_path):
-        return pd.read_csv(cache_path, dtype={"hd": str, "登録番号": str})
+        cached = pd.read_csv(cache_path, dtype={"hd": str, "登録番号": str})
+        # 旧版のキャッシュ（決まり手・本番STなし）は取り直す
+        if "決まり手" in cached.columns and "本番ST" in cached.columns:
+            return cached
 
     ym = dt.strftime("%Y%m")
     ymd_short = dt.strftime("%y%m%d")
@@ -664,7 +797,8 @@ def _prepare_training_frame(df: pd.DataFrame) -> pd.DataFrame:
     df = df[df.groupby("race_id")["枠番"].transform("count") == 6].reset_index(drop=True)
     df = add_race_features(df, "race_id")
     for col in FEATURE_COLS:
-        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0).astype(float)
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0).astype(float)
     df["jcd"] = df["jcd"].astype(int)
     df["label"] = df["着順"].map({1: 3, 2: 2, 3: 1}).fillna(0).astype(int)
     return df
@@ -744,17 +878,20 @@ def pl_top3_logloss(preds: np.ndarray, targets) -> float:
     return -ll / R
 
 
-def train_model(val_ratio: float = 0.15):
+def train_model(val_ratio: float = 0.15, features: list | None = None, out_path: str = MODEL_PKL, raw=None):
     import lightgbm as lgb
+    FEATURE_COLS = features or globals()["FEATURE_COLS"]  # この関数の中だけ、使う特徴量を差し替える
 
-    if not os.path.exists(DATA_CSV):
-        print("学習データがありません。")
-        return
-
-    raw = pd.read_csv(DATA_CSV, dtype={"hd": str, "登録番号": str})
-    if "ST_レース内差" in raw.columns or raw["風速"].max() > 30:
-        print("⚠️ 旧形式の race_history.csv です。--days を指定してデータを取り直してください。")
-        return
+    if raw is None:
+        if not os.path.exists(DATA_CSV):
+            print("学習データがありません。")
+            return
+        raw = pd.read_csv(DATA_CSV, dtype={"hd": str, "登録番号": str})
+        if "ST_レース内差" in raw.columns or raw["風速"].max() > 30:
+            print("⚠️ 旧形式の race_history.csv です。--days を指定してデータを取り直してください。")
+            return
+        if any(c in FEATURE_COLS for c in RACER_COLS):
+            raw = add_racer_history_features(raw)
     df = _prepare_training_frame(raw)
     # 1・2・3着が揃っているレースだけ使う（F・欠場などで欠けたレースを除く）
     r = df["着順"].to_numpy().reshape(-1, 6)
@@ -820,16 +957,34 @@ def train_model(val_ratio: float = 0.15):
         "val_metrics": metrics,
         "trained_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
     }
-    with open(MODEL_PKL, "wb") as fp:
+    with open(out_path, "wb") as fp:
         pickle.dump(bundle, fp)
-    print(f"AIモデルを {MODEL_PKL} に保存しました")
+    print(f"AIモデルを {out_path} に保存しました")
+    return metrics
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--days", type=int, default=365, help="学習に使う過去日数（初回は時間がかかりますが2回目以降はキャッシュ）")
     parser.add_argument("--skip-download", action="store_true", help="race_history.csv をそのまま使って学習だけ行う")
+    parser.add_argument("--compare", action="store_true",
+                        help="今の特徴量と、選手の傾向を足した特徴量の2つを同じ条件で学習して比べる。"
+                             "新しいモデルは kyotei_lgb_model_new.pkl に保存（本番のモデルは上書きしない）")
     args = parser.parse_args()
     if not args.skip_download:
         collect_bulk_history(days_back=args.days)
-    train_model()
+    if args.compare:
+        raw = pd.read_csv(DATA_CSV, dtype={"hd": str, "登録番号": str})
+        print("選手の傾向を計算中...")
+        raw = add_racer_history_features(raw)
+        print("\n########## ① 今の特徴量 ##########")
+        m_old = train_model(features=LEGACY_FEATURE_COLS, out_path="kyotei_lgb_model_legacy_check.pkl", raw=raw)
+        print("\n########## ② 選手の傾向を追加 ##########")
+        m_new = train_model(features=FEATURE_COLS, out_path="kyotei_lgb_model_new.pkl", raw=raw)
+        print("\n========== 比較（同じ検証期間） ==========")
+        keys = [k for k in m_new if isinstance(m_new[k], float)]
+        print(pd.DataFrame({"① 今": [m_old[k] for k in keys], "② 選手の傾向あり": [m_new[k] for k in keys]},
+                           index=keys).round(4).to_string())
+        print("※ 3連単loglossは小さいほど良い、それ以外は大きいほど良い")
+    else:
+        train_model()

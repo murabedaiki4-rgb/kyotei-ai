@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -26,7 +27,7 @@ COLUMNS = [
     "記録日時", "hd", "jcd", "競艇場", "rno",
     "区分", "買い目", "AI的中確率(%)", "直前オッズ", "期待値(EV)",
     "投資額", "確定済", "着順結果", "的中", "払戻金",
-    "買い目表記", "展開予想", "レースタイプ",
+    "買い目表記", "展開予想", "レースタイプ", "信頼度",
 ]
 
 SCOPES = [
@@ -143,7 +144,7 @@ def _normalize_logs_df(df: pd.DataFrame) -> pd.DataFrame:
     df["払戻金"] = df["払戻金"].apply(lambda x: _to_int(x, 0))
     df["確定済"] = df["確定済"].astype(str).str.strip().str.upper().isin(["TRUE", "1", "YES"])
     df["的中"] = df["的中"].astype(str).str.strip().str.upper().isin(["TRUE", "1", "YES"])
-    for c in ["買い目表記", "展開予想", "レースタイプ"]:
+    for c in ["買い目表記", "展開予想", "レースタイプ", "信頼度"]:
         df[c] = df[c].astype(str).fillna("")
     return df
 
@@ -313,6 +314,45 @@ def get_today_active_venues(hd: str) -> list[str]:
         return []
 
 
+def _parse_refund_boats(soup) -> list:
+    """返還になった艇（欠場・フライング・出遅れ）を探す。その艇を含む買い目は賭け金がそのまま戻る。
+    ① 「返還」の見出しがある表の艇番  ② 着順の欄が F・L・K（欠場）の艇  の両方を見る"""
+    boats = set()
+    try:
+        for cell in soup.find_all(["th", "td"]):
+            if unicodedata.normalize("NFKC", cell.get_text(strip=True)) != "返還":
+                continue
+            table = cell.find_parent("table")
+            if table is None:
+                continue
+            for sp in table.find_all("span", class_=re.compile(r"numberSet1_number")):
+                t = unicodedata.normalize("NFKC", sp.get_text(strip=True))
+                if t in {"1", "2", "3", "4", "5", "6"}:
+                    boats.add(int(t))
+        for tr in soup.find_all("tr"):
+            tds = tr.find_all("td")
+            if len(tds) < 3:
+                continue
+            rank = unicodedata.normalize("NFKC", tds[0].get_text(strip=True)).upper()
+            if not re.fullmatch(r"(F|L|L0|L1|K|K0|K1|欠|欠場)", rank):
+                continue
+            boat = unicodedata.normalize("NFKC", tds[1].get_text(strip=True))
+            if boat in {"1", "2", "3", "4", "5", "6"}:
+                boats.add(int(boat))
+    except Exception:
+        pass
+    return sorted(boats) if len(boats) <= 4 else []
+
+
+def _settle_row(combo: str, stake: int, win_combo: str, payout_per_100: int, refund: list) -> tuple:
+    """1点ぶんの (的中, 払戻金)。返還艇を含む買い目は賭け金をそのまま返す（的中には数えない）"""
+    if refund and any(str(b) in combo.split("-") for b in refund):
+        return False, int(stake)
+    if combo == win_combo:
+        return True, int(stake // 100 * payout_per_100)
+    return False, 0
+
+
 def get_race_result(hd: str, jcd: str, rno: int) -> dict:
     """レース結果ページから確定3連単の着順と100円あたり払戻金を取得"""
     jcd_pad = str(jcd).zfill(2)
@@ -342,7 +382,7 @@ def get_race_result(hd: str, jcd: str, rno: int) -> dict:
 
                 if combo and m_pay:
                     payout = _to_int(m_pay.group(1), 0)
-                    return {"finished": True, "combo": combo, "payout": payout}
+                    return {"finished": True, "combo": combo, "payout": payout, "refund": _parse_refund_boats(soup)}
         return {"finished": False}
     except Exception:
         return {"finished": False}
@@ -416,6 +456,7 @@ def save_predictions(
             "買い目表記": str(row.get("買い目表記", "") or ""),
             "展開予想": str(row.get("展開予想", "") or ""),
             "レースタイプ": str(row.get("レースタイプ", "") or ""),
+            "信頼度": str(row.get("信頼度", "") or ""),
         }
         new_rows.append([rec.get(h, "") for h in header])
 
@@ -452,10 +493,12 @@ def settle_results() -> int:
         payout_per_100 = _to_int(res["payout"], 0)
         result_rows.append([hd, jcd, JCD_MAP.get(jcd, jcd), rno, win_combo, payout_per_100, now_str])
 
+        refund = res.get("refund", [])
+        if refund:
+            print(f"  -> 返還あり {JCD_MAP.get(jcd, jcd)} {rno}R: {refund}号艇")
         mask = (df["hd"] == hd) & (df["jcd"] == jcd) & (df["rno"] == rno) & (~df["確定済"])
         for i in df.index[mask]:
-            hit = df.at[i, "買い目"] == win_combo
-            pay = int(df.at[i, "投資額"] // 100 * payout_per_100) if hit else 0
+            hit, pay = _settle_row(str(df.at[i, "買い目"]), int(df.at[i, "投資額"]), win_combo, payout_per_100, refund)
             row_no = i + 2
             vals = {"確定済": "TRUE", "着順結果": win_combo, "的中": "TRUE" if hit else "FALSE", "払戻金": pay}
             for c, v in vals.items():
@@ -463,11 +506,63 @@ def settle_results() -> int:
                     updates.append({"range": f"{_col_letter(col_idx[c])}{row_no}", "values": [[v]]})
         updated_races += 1
 
+    updates += _backfill_refunds(df, col_idx, settled_keys={(str(t["hd"]), str(t["jcd"]).zfill(2), int(t["rno"]))
+                                                            for _, t in targets.iterrows()})
     if updates:
         ws.batch_update(updates, value_input_option="RAW")
     if result_rows:
         _get_worksheet(RESULTS_SHEET, RESULT_COLUMNS).append_rows(result_rows, value_input_option="RAW")
     return updated_races
+
+
+REFUND_CHECK_PATH = os.path.join("racer_stats", "refund_checked.json")
+REFUND_BACKFILL_PER_RUN = 2  # 予想が遅れないように1回の起動で2レースまで
+
+
+def _backfill_refunds(df: pd.DataFrame, col_idx: dict, settled_keys: set) -> list:
+    """返還対応の前に確定したレース（今日と昨日）を、1回の起動で数レースずつ見直す。
+    返還艇を含む買い目の払戻金を賭け金に直す。見直したレースは記録して二度は見ない"""
+    try:
+        with open(REFUND_CHECK_PATH, encoding="utf-8") as f:
+            checked = set(json.load(f))
+    except Exception:
+        checked = set()
+    since = (datetime.now(JST) - timedelta(days=1)).strftime("%Y%m%d")
+    done = df[df["確定済"] & (df["hd"].astype(str) >= since)]
+    keys = done[["hd", "jcd", "rno"]].drop_duplicates().iloc[::-1]  # 新しく記録したレース（今日）から見直す
+    updates, n = [], 0
+    for _, k in keys.iterrows():
+        key = (str(k["hd"]), str(k["jcd"]).zfill(2), int(k["rno"]))
+        kid = "_".join(map(str, key))
+        if kid in checked or key in settled_keys:
+            checked.add(kid)
+            continue
+        if n >= REFUND_BACKFILL_PER_RUN:
+            break
+        n += 1
+        res = get_race_result(*key)
+        if not res.get("finished"):
+            continue
+        checked.add(kid)
+        refund = res.get("refund", [])
+        if not refund:
+            continue
+        print(f"  -> 返還の見直し {JCD_MAP.get(key[1], key[1])} {key[2]}R: {refund}号艇")
+        mask = (df["hd"].astype(str) == key[0]) & (df["jcd"] == key[1]) & (df["rno"] == key[2])
+        for i in df.index[mask]:
+            hit, pay = _settle_row(str(df.at[i, "買い目"]), int(df.at[i, "投資額"]), res["combo"],
+                                   _to_int(res["payout"], 0), refund)
+            if "払戻金" in col_idx:
+                updates.append({"range": f"{_col_letter(col_idx['払戻金'])}{i + 2}", "values": [[pay]]})
+            if "的中" in col_idx:
+                updates.append({"range": f"{_col_letter(col_idx['的中'])}{i + 2}", "values": [["TRUE" if hit else "FALSE"]]})
+    try:
+        os.makedirs(os.path.dirname(REFUND_CHECK_PATH), exist_ok=True)
+        with open(REFUND_CHECK_PATH, "w", encoding="utf-8") as f:
+            json.dump(sorted(checked), f)
+    except Exception:
+        pass
+    return updates
 
 
 def _aggregate_by_venue(settled_df: pd.DataFrame) -> pd.DataFrame:
