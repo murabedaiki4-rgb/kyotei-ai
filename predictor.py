@@ -29,7 +29,8 @@ BET_CONFIG = {
     "solid1_obj": "cover",         # 1着鉄板の本線の選び方: main＝確率と期待値を同じくらい / cover＝的中率重視 / all＝1-全-全
     "pts_solid1": (8, 12),        # 1着だけ硬い → 1着固定で2・3着を広げる（全部100円）。検証: 6点76.8%→8〜12点90.4%、1-全-全74.5%
     "main_pts": (4, 8),           # それ以外の本線
-    "ana_enabled": False,         # 穴目を出すか（検証で回収率16〜50%と大きく負けたため停止中。狙い目は出す）
+    "ana_enabled": False,         # 穴目を出すか（検証で回収率16〜50%と大きく負けたため停止中）
+    "nerai_enabled": False,       # 狙い目を出すか（検証3,350レースで回収率71〜74%のため停止中）
     "ana_pts": (2, 4),            # 穴目（1着は1艇固定・4点まで）
     "ana_min_ev": 1.0,            # 穴目の最低平均期待値（これに届く良い穴目がなければ穴目は出さない）
     "nerai_pts": (3, 8),          # 狙い目（条件を満たすときだけ。穴目より点数を多めにできる）
@@ -54,7 +55,7 @@ BET_CONFIG = {
     "sashi_ratio": 0.60,          # 2-1 の市場確率が 1-2 の0.6〜1/0.6倍なら「同じくらい売れている」
     "bet_unit": 100,
     # --- 荒れそうなレース: 4艇BOX（24点・全部100円。このときだけ1レース2,000円を超えてよい）---
-    "box4_enabled": True,
+    "box4_enabled": False,        # 検証3,350レースで回収率75%のため停止
     "box4_max_p1": 0.35,          # 1着の一番手の確率（AI）がこれ未満なら「荒れそう」
     "box4_min_odds": 15.0,        # BOXの24目すべてのオッズがこれを超えるときだけBOX（オッズがなければBOXにしない）
     # --- 信頼度（レースごと・高/中/低）。買い目は変えず、ラベルを付けるだけ ---
@@ -402,6 +403,8 @@ def _best_ana_scenario(lookup, boats, main, ranked, before_info, focus, has_odds
 
     if not cfg.get("ana_enabled", True):
         ana = []
+    if not cfg.get("nerai_enabled", True):
+        nerai = []
     pool, label = (nerai, "狙い目") if nerai else (ana, "穴目")
     if not pool:
         return None

@@ -974,8 +974,8 @@ def build_race_result_table(day_logs: pd.DataFrame, day_results: pd.DataFrame, j
         })
     return pd.DataFrame(rows)
 
-ODDS_BINS = [0, 10, 30, 100, 300, float("inf")]
-ODDS_LABELS = ["10倍未満", "10〜30倍", "30〜100倍", "100〜300倍", "300倍以上"]
+ODDS_BINS = [0, 10, 20, 50, 100, 300, float("inf")]
+ODDS_LABELS = ["10倍未満", "10〜20倍", "20〜50倍", "50〜100倍", "100〜300倍", "300倍以上"]
 
 def prepare_analysis_df(logs: pd.DataFrame, cutoff_hd: str | None) -> pd.DataFrame:
     if logs.empty:
@@ -1476,9 +1476,27 @@ with tab6:
         st.caption("差し・まくり・まくり差し・カドまくり・攻め流れBOX・外の伸び・総合 のどれが当たっているか。")
         show_roi_table(summarize_by(adf[adf["本線/穴目"] != "本線"], ["本線/穴目", "穴目の展開"]))
 
-        st.subheader("④ オッズ帯別（買い目1点ごと）")
-        st.caption("どの配当帯の買い目が利益を出しているか。")
-        show_roi_table(summarize_bets(adf, "オッズ帯"), None)
+        st.subheader("④ オッズ帯別（本線の買い目1点ごと）")
+        st.caption("どの配当帯の買い目が利益を出しているか。オッズは予想を確定したとき（締切7〜8分前）のもの。"
+                   "過去3,350レースの検証では、20倍以下は回収率75%前後、20〜300倍は93〜96%だった。"
+                   "下の（参考）の行は、その帯だけを買っていた場合の成績。")
+        main_bets = adf[adf["本線/穴目"] == "本線"]
+        band_tbl = summarize_bets(main_bets, "オッズ帯")
+        extra = []
+        for label, m in [("（参考）20〜300倍だけ", (main_bets["直前オッズ"] >= 20) & (main_bets["直前オッズ"] < 300)),
+                         ("（参考）20倍以上すべて", main_bets["直前オッズ"] >= 20),
+                         ("（参考）本線すべて", main_bets["直前オッズ"].notna())]:
+            sub = main_bets[m]
+            if sub.empty:
+                continue
+            inv, pay = int(sub["投資額"].sum()), int(sub["払戻金"].sum())
+            extra.append({"オッズ帯": label, "点数": len(sub), "的中数": int(sub["的中"].sum()), "投資額": inv,
+                          "払戻額": pay, "的中率(%)": round(sub["的中"].mean() * 100, 2),
+                          "回収率(%)": round(pay / inv * 100, 1) if inv else 0.0, "収支(円)": pay - inv})
+        if extra:
+            band_tbl["オッズ帯"] = band_tbl["オッズ帯"].astype(str)
+            band_tbl = pd.concat([band_tbl, pd.DataFrame(extra)], ignore_index=True)
+        show_roi_table(band_tbl, None)
 
         st.subheader("⑤ 本線の点数別")
         st.caption("本線を何点で買ったレースの成績が良いか。")
