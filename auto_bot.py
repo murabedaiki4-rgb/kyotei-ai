@@ -373,7 +373,7 @@ def run_auto_bot(max_diff_min: float = 13.0, min_diff_min: float = 1.0, force_te
     print(f"完了: 新規記録 {recorded_races} レース")
 
 BACKTEST_FLAG = "run_backtest.flag"     # このファイルがあると、夜に1回だけ backtest.py を裏で起動する
-BACKTEST_START = (21, 30)               # 21:30以降（レースが終わってから）
+BACKTEST_START = (20, 50)               # 20:50以降（その日の最終レースの締切が過ぎてから）
 BACKTEST_ARGS = ["--days", "25", "--stop-at", "07:00"]
 
 

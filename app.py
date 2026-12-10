@@ -703,6 +703,9 @@ def render_boat_info(boats: list):
             "※ 展示航走の結果が出る前に確定した予想です。展示タイム・チルト・進入は予想に反映されていません。</div>",
             unsafe_allow_html=True,
         )
+    # 欠場艇: ほかの艇には展示タイムがあるのに、その艇だけない → 表から外す
+    if not any(b.get("展示前") for b in boats) and any(b.get("展示") for b in boats):
+        boats = [b for b in boats if b.get("展示")]
     rows = []
     for b in sorted(boats, key=lambda x: (x.get("進入") or x.get("枠") or 9)):
         tilt = b.get("チルト")
