@@ -2,7 +2,7 @@ import os
 import re
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import streamlit as st
 import pandas as pd
@@ -1203,6 +1203,11 @@ with tab2:
         st.info("本日のスケジュールデータを取得できませんでした。")
     else:
         sched_df = pd.DataFrame(sched_list)
+        # 結果が出たレース（Botが結果を照合して results シートに書いたもの）
+        done_keys = set()
+        if results_df is not None and not results_df.empty:
+            r_today = results_df[results_df["hd"].astype(str) == today_hd]
+            done_keys = {(str(j).zfill(2), int(float(r))) for j, r in zip(r_today["jcd"], r_today["rno"])}
         venue_rows = []
         for jcd_code, group in sched_df.groupby("jcd", sort=True):
             jcd_pad = str(jcd_code).zfill(2)
@@ -1212,18 +1217,23 @@ with tab2:
                 r_num = int(r_item["R"])
                 dl_str = str(r_item["締切時刻"]).strip()
                 dl_dt = _get_race_deadline_dt(today_hd, jcd_pad, r_num, dl_str)
-                if dl_dt is not None and dl_dt >= current_dt_t2:
-                    upcoming.append((dl_dt, r_num, dl_str))
+                if dl_dt is None:
+                    continue
+                # 締切を過ぎても、結果が出るまで（最大30分）は「レース中」として残す
+                racing = (dl_dt < current_dt_t2 and (jcd_pad, r_num) not in done_keys
+                          and current_dt_t2 - dl_dt <= timedelta(minutes=30))
+                if dl_dt >= current_dt_t2 or racing:
+                    upcoming.append((dl_dt, r_num, dl_str, racing))
             upcoming.sort(key=lambda x: x[0])
             if upcoming:
-                next_dt, next_rno, next_dl = upcoming[0]
+                next_dt, next_rno, next_dl, racing = upcoming[0]
                 mins = int((next_dt - current_dt_t2).total_seconds() // 60)
                 venue_rows.append({
                     "_sort": next_dt.timestamp(),
                     "競艇場": f"{jcd_pad}:{venue_name}",
                     "一番近いレース": f"{next_rno}R",
                     "締切時刻": next_dl,
-                    "締切まで": f"あと{mins}分",
+                    "締切まで": "🚤 レース中" if racing else f"あと{mins}分",
                 })
             else:
                 venue_rows.append({
