@@ -704,7 +704,9 @@ def render_boat_info(boats: list):
             unsafe_allow_html=True,
         )
     # 欠場艇: ほかの艇には展示タイムがあるのに、その艇だけない → 表から外す
+    scratched = []
     if not any(b.get("展示前") for b in boats) and any(b.get("展示") for b in boats):
+        scratched = sorted(int(b["枠"]) for b in boats if not b.get("展示"))
         boats = [b for b in boats if b.get("展示")]
     rows = []
     for b in sorted(boats, key=lambda x: (x.get("進入") or x.get("枠") or 9)):
@@ -745,7 +747,10 @@ def render_boat_info(boats: list):
         "<th>進入</th><th>艇</th><th>選手</th><th>級</th><th>展示タイム</th><th>チルト</th>"
         "<th>展示コースでの成績</th><th>全国勝率</th><th>モーター</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
-        "<div style='font-size:11px; color:#64748b; margin:-10px 0 14px;'>"
+        + (f"<div style='margin:-8px 0 14px; font-weight:700; color:#475569; white-space:nowrap;'>"
+           f"{''.join(boat_badge_html(b) for b in scratched)}<span style='margin-left:4px;'>欠場</span></div>"
+           if scratched else "")
+        + "<div style='font-size:11px; color:#64748b; margin:-10px 0 14px;'>"
         "進入は展示航走のもの。展示コースでの成績＝過去の結果で、その選手が今回の展示と同じコースから出走したときの1着回数と3連対率。"
         "緑＝展示タイム1位・そのコースの平均より1.5倍以上勝っている、赤＝チルト3度</div>"
     )
